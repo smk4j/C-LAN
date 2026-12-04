@@ -17,7 +17,7 @@ C-LAN has no cloud service or relay. Devices need to be on a LAN that permits UD
 
 ## Platform status
 
-The Android project is initialized. The GitHub Actions workflow builds an installable arm64 debug APK on pushes to `main` and can also be started manually; download it from the workflow run's artifacts. Android support still needs device testing, including camera access, local-network permissions, and file-picker behavior.
+GitHub Actions builds an installable arm64 debug APK, an Apple Silicon macOS DMG, and x64 Windows installers on pushes to `main`; each workflow can also be started manually. A successful build replaces older artifacts for that platform, while workflow run history remains available. Failed builds leave the last successful artifact in place. Download the current packages from the latest successful workflow run. Desktop installers are not code-signed, so macOS or Windows may show an unsigned-app warning. Android support still needs device testing, including camera access, local-network permissions, and file-picker behavior.
 
 ## Development
 

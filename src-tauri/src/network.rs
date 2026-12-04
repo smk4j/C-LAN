@@ -2,6 +2,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload as AeadPayload},
     ChaCha20Poly1305, Nonce,
 };
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,6 +27,7 @@ const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 const SYNC_INTERVAL: Duration = Duration::from_secs(12);
 const JOIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PENDING_JOIN_REQUESTS: usize = 50;
+const MAX_GROUP_TOMBSTONES: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +43,12 @@ pub struct Group {
     pub name: String,
     pub code: String,
     pub created_at: u64,
+    #[serde(default)]
+    pub owner_device_id: Option<String>,
+    #[serde(default)]
+    pub owner_public_key: Option<String>,
+    #[serde(default)]
+    pub owner_signature: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +95,15 @@ pub struct PendingJoinRequest {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OnlineMember {
+    pub group_id: String,
+    pub device_id: String,
+    pub name: String,
+    pub is_local: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub device_id: String,
     pub profile: Option<DeviceProfile>,
@@ -95,7 +112,18 @@ pub struct Snapshot {
     pub files: Vec<FileTransfer>,
     pub nearby_groups: Vec<NearbyGroup>,
     pub pending_join_requests: Vec<PendingJoinRequest>,
+    pub online_members: Vec<OnlineMember>,
     pub online_peers: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardEntry {
+    pub id: String,
+    pub kind: String,
+    pub text: Option<String>,
+    pub image: Option<String>,
+    pub created_at: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,6 +141,12 @@ struct PersistedData {
     groups: Vec<Group>,
     messages: Vec<ChatMessage>,
     files: Vec<StoredFile>,
+    #[serde(default)]
+    clipboard_entries: Vec<ClipboardEntry>,
+    #[serde(default)]
+    owner_signing_keys: HashMap<String, String>,
+    #[serde(default)]
+    group_tombstones: Vec<GroupTombstone>,
 }
 
 impl Default for PersistedData {
@@ -123,6 +157,9 @@ impl Default for PersistedData {
             groups: Vec::new(),
             messages: Vec::new(),
             files: Vec::new(),
+            clipboard_entries: Vec::new(),
+            owner_signing_keys: HashMap::new(),
+            group_tombstones: Vec::new(),
         }
     }
 }
@@ -133,6 +170,43 @@ struct AdvertisedGroup {
     id: String,
     name: String,
     code_fingerprint: String,
+    #[serde(default)]
+    owner_device_id: Option<String>,
+    #[serde(default)]
+    owner_public_key: Option<String>,
+    #[serde(default)]
+    owner_signature: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupTombstone {
+    group_id: String,
+    owner_device_id: String,
+    owner_public_key: String,
+    deleted_at: u64,
+    signature: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupOwnerProof<'a> {
+    domain: &'static str,
+    group_id: &'a str,
+    name: &'a str,
+    code_fingerprint: String,
+    owner_device_id: &'a str,
+    owner_public_key: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupTombstoneProof<'a> {
+    domain: &'static str,
+    group_id: &'a str,
+    owner_device_id: &'a str,
+    owner_public_key: &'a str,
+    deleted_at: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,6 +215,8 @@ struct Beacon {
     device_id: String,
     device_name: String,
     groups: Vec<AdvertisedGroup>,
+    #[serde(default)]
+    deleted_groups: Vec<GroupTombstone>,
 }
 
 #[derive(Clone, Debug)]
@@ -345,10 +421,33 @@ impl LanService {
             .map_err(|_| "LAN peer list is unavailable.".to_string())?;
         let mut nearby: HashMap<String, NearbyGroup> = HashMap::new();
         let local_ids: HashSet<&str> = data.groups.iter().map(|group| group.id.as_str()).collect();
+        let mut online_members = Vec::new();
+        let mut known_members = HashSet::new();
+
+        if let Some(profile) = &data.profile {
+            for group in &data.groups {
+                if known_members.insert((group.id.clone(), data.device_id.clone())) {
+                    online_members.push(OnlineMember {
+                        group_id: group.id.clone(),
+                        device_id: data.device_id.clone(),
+                        name: profile.name.clone(),
+                        is_local: true,
+                    });
+                }
+            }
+        }
 
         for peer in peers.values() {
             for group in &peer.groups {
                 if local_ids.contains(group.id.as_str()) {
+                    if known_members.insert((group.id.clone(), peer.device_id.clone())) {
+                        online_members.push(OnlineMember {
+                            group_id: group.id.clone(),
+                            device_id: peer.device_id.clone(),
+                            name: peer.device_name.clone(),
+                            is_local: false,
+                        });
+                    }
                     continue;
                 }
                 let entry = nearby.entry(group.id.clone()).or_insert_with(|| NearbyGroup {
@@ -364,6 +463,12 @@ impl LanService {
 
         let mut nearby_groups: Vec<NearbyGroup> = nearby.into_values().collect();
         nearby_groups.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+        online_members.sort_by(|left, right| {
+            left.group_id
+                .cmp(&right.group_id)
+                .then_with(|| right.is_local.cmp(&left.is_local))
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
 
         Ok(Snapshot {
             device_id: data.device_id,
@@ -373,6 +478,7 @@ impl LanService {
             files: data.files.into_iter().map(|file| file.transfer).collect(),
             nearby_groups,
             pending_join_requests,
+            online_members,
             online_peers: peers.len(),
         })
     }
@@ -454,22 +560,119 @@ impl LanService {
         if name.is_empty() || name.chars().count() > 48 {
             return Err("Enter a group name between 1 and 48 characters.".into());
         }
-        let group = Group {
-            id: Uuid::new_v4().to_string(),
-            name: name.to_string(),
-            code: Uuid::new_v4().simple().to_string().to_uppercase(),
-            created_at: now_millis(),
-        };
         let mut data = self.lock_data()?;
         if data.profile.is_none() {
             return Err("Set a device name before creating a group.".into());
         }
+        let signing_key = random_signing_key();
+        let owner_public_key = encode_hex(signing_key.verifying_key().as_bytes());
+        let mut group = Group {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            code: Uuid::new_v4().simple().to_string().to_uppercase(),
+            created_at: now_millis(),
+            owner_device_id: Some(data.device_id.clone()),
+            owner_public_key: Some(owner_public_key),
+            owner_signature: None,
+        };
+        group.owner_signature = Some(sign_group_metadata(&group, &signing_key)?);
+        data.owner_signing_keys
+            .insert(group.id.clone(), encode_hex(&signing_key.to_bytes()));
         data.groups.push(group.clone());
         self.persist_locked(&data)?;
         drop(data);
         self.emit_update();
         self.broadcast_beacon();
         Ok(group)
+    }
+
+    pub fn claim_legacy_group(&self, group_id: String) -> Result<Group, String> {
+        let mut data = self.lock_data()?;
+        let index = data
+            .groups
+            .iter()
+            .position(|group| group.id == group_id)
+            .ok_or_else(|| "That group is no longer available.".to_string())?;
+        let group = &data.groups[index];
+        if group.owner_device_id.is_some()
+            || group.owner_public_key.is_some()
+            || group.owner_signature.is_some()
+        {
+            return Err("This group already has owner information.".into());
+        }
+
+        let signing_key = random_signing_key();
+        let owner_public_key = encode_hex(signing_key.verifying_key().as_bytes());
+        let mut claimed = group.clone();
+        claimed.owner_device_id = Some(data.device_id.clone());
+        claimed.owner_public_key = Some(owner_public_key);
+        claimed.owner_signature = None;
+        claimed.owner_signature = Some(sign_group_metadata(&claimed, &signing_key)?);
+
+        data.owner_signing_keys
+            .insert(group_id.clone(), encode_hex(&signing_key.to_bytes()));
+        data.groups[index] = claimed.clone();
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        self.broadcast_beacon();
+        Ok(claimed)
+    }
+
+    pub fn delete_group(
+        &self,
+        group_id: String,
+        confirm_name: String,
+    ) -> Result<Vec<String>, String> {
+        let mut data = self.lock_data()?;
+        let group = data
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .cloned()
+            .ok_or_else(|| "That group is no longer available.".to_string())?;
+        if confirm_name != group.name {
+            return Err("Type the exact group name to confirm deletion.".into());
+        }
+        if group.owner_device_id.as_deref() != Some(data.device_id.as_str()) {
+            return Err("Only the device that created this group can delete it.".into());
+        }
+        validate_group_owner_proof(&group)?;
+        let signing_key = data
+            .owner_signing_keys
+            .get(&group_id)
+            .map(|encoded| decode_signing_key(encoded))
+            .transpose()?
+            .ok_or_else(|| "This device does not hold the group owner's signing key.".to_string())?;
+        let expected_public_key = encode_hex(signing_key.verifying_key().as_bytes());
+        if group.owner_public_key.as_deref() != Some(expected_public_key.as_str()) {
+            return Err("The group owner key could not be verified.".into());
+        }
+
+        let tombstone = sign_group_tombstone(&group, &signing_key)?;
+        let mut updated = data.clone();
+        updated
+            .group_tombstones
+            .retain(|existing| existing.group_id != group_id);
+        updated.group_tombstones.push(tombstone);
+        updated.group_tombstones.sort_by_key(|item| item.deleted_at);
+        if updated.group_tombstones.len() > MAX_GROUP_TOMBSTONES {
+            let excess = updated.group_tombstones.len() - MAX_GROUP_TOMBSTONES;
+            updated.group_tombstones.drain(..excess);
+        }
+        let files_to_remove = remove_group_records(&mut updated, &group_id);
+        self.persist_locked(&updated)?;
+        *data = updated;
+        drop(data);
+
+        if let Ok(mut pending) = self.inner.pending_joins.lock() {
+            pending.retain(|_, request| request.request.group_id != group_id);
+        }
+
+        let cleanup_warnings = remove_staged_files(&self.inner.data_dir, files_to_remove);
+        self.emit_update();
+        self.broadcast_beacon();
+        Ok(cleanup_warnings)
     }
 
     pub fn join_group(&self, code: String) -> Result<Group, String> {
@@ -496,7 +699,11 @@ impl LanService {
             name: discovered.1.name,
             code,
             created_at: now_millis(),
+            owner_device_id: discovered.1.owner_device_id,
+            owner_public_key: discovered.1.owner_public_key,
+            owner_signature: discovered.1.owner_signature,
         };
+        validate_group_owner_proof(&group)?;
         let mut data = self.lock_data()?;
         if let Some(existing) = data.groups.iter().find(|item| item.id == group.id) {
             return Ok(existing.clone());
@@ -569,6 +776,52 @@ impl LanService {
         drop(data);
         self.emit_update();
         Ok(message)
+    }
+
+    pub fn save_clipboard_entry(
+        &self,
+        kind: String,
+        text: Option<String>,
+        image: Option<String>,
+    ) -> Result<ClipboardEntry, String> {
+        let entry = ClipboardEntry {
+            id: Uuid::new_v4().to_string(),
+            kind,
+            text,
+            image,
+            created_at: now_millis(),
+        };
+        let mut data = self.lock_data()?;
+        data.clipboard_entries.push(entry.clone());
+        const MAX_CLIPBOARD_ENTRIES: usize = 40;
+        if data.clipboard_entries.len() > MAX_CLIPBOARD_ENTRIES {
+            let excess = data.clipboard_entries.len() - MAX_CLIPBOARD_ENTRIES;
+            data.clipboard_entries
+                .sort_by_key(|item| item.created_at);
+            data.clipboard_entries.drain(..excess);
+        }
+        self.persist_locked(&data)?;
+        Ok(entry)
+    }
+
+    pub fn get_clipboard_entries(&self) -> Result<Vec<ClipboardEntry>, String> {
+        let mut entries = self.lock_data()?.clipboard_entries.clone();
+        entries.sort_by_key(|entry| entry.created_at);
+        Ok(entries)
+    }
+
+    pub fn remove_clipboard_entry(&self, id: String) -> Result<(), String> {
+        let mut data = self.lock_data()?;
+        data.clipboard_entries.retain(|entry| entry.id != id);
+        self.persist_locked(&data)?;
+        Ok(())
+    }
+
+    pub fn clear_clipboard_entries(&self) -> Result<(), String> {
+        let mut data = self.lock_data()?;
+        data.clipboard_entries.clear();
+        self.persist_locked(&data)?;
+        Ok(())
     }
 
     pub fn send_paths(&self, group_id: String, paths: Vec<String>) -> Result<Vec<FileTransfer>, String> {
@@ -732,7 +985,17 @@ impl LanService {
                     id: group.id.clone(),
                     name: group.name.clone(),
                     code_fingerprint: code_fingerprint(&group.code),
+                    owner_device_id: group.owner_device_id.clone(),
+                    owner_public_key: group.owner_public_key.clone(),
+                    owner_signature: group.owner_signature.clone(),
                 })
+                .collect(),
+            deleted_groups: data
+                .group_tombstones
+                .iter()
+                .rev()
+                .take(MAX_GROUP_TOMBSTONES)
+                .cloned()
                 .collect(),
         };
         if let Ok(bytes) = serde_json::to_vec(&beacon) {
@@ -747,7 +1010,7 @@ impl LanService {
         }
     }
 
-    fn receive_beacon(&self, beacon: Beacon, source: SocketAddr) {
+    fn receive_beacon(&self, mut beacon: Beacon, source: SocketAddr) {
         let local_id = match self.lock_data() {
             Ok(data) => data.device_id.clone(),
             Err(_) => return,
@@ -755,6 +1018,38 @@ impl LanService {
         if beacon.device_id == local_id {
             return;
         }
+        beacon.deleted_groups.truncate(MAX_GROUP_TOMBSTONES);
+        for tombstone in &beacon.deleted_groups {
+            if let Err(error) = self.apply_group_tombstone(tombstone) {
+                eprintln!("C-LAN could not apply a group deletion notice: {error}");
+            }
+        }
+        let mut known_tombstones = match self.lock_data() {
+            Ok(data) => data.group_tombstones.clone(),
+            Err(_) => return,
+        };
+        known_tombstones.extend(
+            beacon
+                .deleted_groups
+                .iter()
+                .filter(|tombstone| validate_group_tombstone(tombstone).is_ok())
+                .cloned(),
+        );
+        beacon.groups.retain(|group| {
+            !known_tombstones.iter().any(|tombstone| {
+                if tombstone.group_id != group.id {
+                    return false;
+                }
+                let advertised_has_owner = group.owner_device_id.is_some()
+                    || group.owner_public_key.is_some()
+                    || group.owner_signature.is_some();
+                if !advertised_has_owner {
+                    return validate_group_tombstone(tombstone).is_ok();
+                }
+                tombstone.owner_device_id == group.owner_device_id.as_deref().unwrap_or("")
+                    && tombstone.owner_public_key == group.owner_public_key.as_deref().unwrap_or("")
+            })
+        });
         let address = SocketAddr::new(source.ip(), TCP_PORT);
         let mut changed = false;
         if let Ok(mut peers) = self.inner.peers.write() {
@@ -781,6 +1076,53 @@ impl LanService {
         if changed {
             self.emit_update();
         }
+    }
+
+    fn apply_group_tombstone(&self, tombstone: &GroupTombstone) -> Result<bool, String> {
+        if validate_group_tombstone(tombstone).is_err() {
+            return Ok(false);
+        }
+        let mut data = self.lock_data()?;
+        if let Some(existing) = data
+            .group_tombstones
+            .iter()
+            .find(|existing| existing.group_id == tombstone.group_id)
+        {
+            return Ok(existing == tombstone);
+        }
+        let Some(group) = data
+            .groups
+            .iter()
+            .find(|group| group.id == tombstone.group_id)
+        else {
+            return Ok(false);
+        };
+        if !group_matches_tombstone(group, tombstone) {
+            return Ok(false);
+        }
+
+        let mut updated = data.clone();
+        let paths = remove_group_records(&mut updated, &tombstone.group_id);
+        updated.group_tombstones.push(tombstone.clone());
+        updated.group_tombstones.sort_by_key(|item| item.deleted_at);
+        if updated.group_tombstones.len() > MAX_GROUP_TOMBSTONES {
+            let excess = updated.group_tombstones.len() - MAX_GROUP_TOMBSTONES;
+            updated.group_tombstones.drain(..excess);
+        }
+        self.persist_locked(&updated)?;
+        *data = updated;
+        drop(data);
+
+        if let Ok(mut pending) = self.inner.pending_joins.lock() {
+            pending.retain(|_, request| request.request.group_id != tombstone.group_id);
+        }
+
+        let warnings = remove_staged_files(&self.inner.data_dir, paths);
+        if !warnings.is_empty() {
+            eprintln!("C-LAN deletion cleanup warning: {}", warnings.join(" "));
+        }
+        self.emit_update();
+        Ok(true)
     }
 
     fn sync_matching_groups(&self, peer_id: &str) {
@@ -972,6 +1314,13 @@ impl LanService {
             return Err("The approved group details did not match the discovery beacon.".into());
         }
         let group = Group { code, ..group };
+        validate_group_owner_proof(&group)?;
+        if advertised.owner_device_id != group.owner_device_id
+            || advertised.owner_public_key != group.owner_public_key
+            || advertised.owner_signature != group.owner_signature
+        {
+            return Err("The approved group owner details did not match discovery.".into());
+        }
         let mut data = self.lock_data()?;
         if let Some(existing) = data.groups.iter().find(|existing| existing.id == group.id) {
             if existing.code != group.code {
@@ -1589,6 +1938,203 @@ fn code_fingerprint(code: &str) -> String {
     encode_hex(&digest)
 }
 
+fn random_signing_key() -> SigningKey {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    SigningKey::from_bytes(&bytes)
+}
+
+fn decode_signing_key(encoded: &str) -> Result<SigningKey, String> {
+    let bytes = decode_hex(encoded)?;
+    let seed: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "The group owner key is invalid.".to_string())?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn group_owner_proof(group: &Group) -> Result<Vec<u8>, String> {
+    let (Some(owner_device_id), Some(owner_public_key)) = (
+        group.owner_device_id.as_deref(),
+        group.owner_public_key.as_deref(),
+    ) else {
+        return Err("The group does not include complete owner information.".into());
+    };
+    serde_json::to_vec(&GroupOwnerProof {
+        domain: "c-lan-group-owner-v1",
+        group_id: &group.id,
+        name: &group.name,
+        code_fingerprint: code_fingerprint(&group.code),
+        owner_device_id,
+        owner_public_key,
+    })
+    .map_err(|_| "Could not verify the group owner information.".to_string())
+}
+
+fn sign_group_metadata(group: &Group, signing_key: &SigningKey) -> Result<String, String> {
+    Ok(encode_hex(&signing_key.sign(&group_owner_proof(group)?).to_bytes()))
+}
+
+fn validate_group_owner_proof(group: &Group) -> Result<(), String> {
+    let owner_fields = [
+        group.owner_device_id.is_some(),
+        group.owner_public_key.is_some(),
+        group.owner_signature.is_some(),
+    ];
+    if owner_fields.iter().all(|present| !present) {
+        return Ok(());
+    }
+    if owner_fields.iter().any(|present| !present) {
+        return Err("The group owner information is incomplete.".into());
+    }
+    if Uuid::parse_str(&group.id).is_err()
+        || Uuid::parse_str(
+            group
+                .owner_device_id
+                .as_deref()
+                .ok_or_else(|| "The group owner device is missing.".to_string())?,
+        )
+        .is_err()
+    {
+        return Err("The group owner information is invalid.".into());
+    }
+
+    let public_key = group
+        .owner_public_key
+        .as_deref()
+        .ok_or_else(|| "The group owner key is missing.".to_string())?;
+    let signature = group
+        .owner_signature
+        .as_deref()
+        .ok_or_else(|| "The group owner signature is missing.".to_string())?;
+    let public_key_bytes: [u8; 32] = decode_hex(public_key)?
+        .try_into()
+        .map_err(|_| "The group owner key is invalid.".to_string())?;
+    let verifying_key = VerifyingKey::from_bytes(&public_key_bytes)
+        .map_err(|_| "The group owner key is invalid.".to_string())?;
+    let signature = Signature::from_slice(&decode_hex(signature)?)
+        .map_err(|_| "The group owner signature is invalid.".to_string())?;
+    verifying_key
+        .verify(&group_owner_proof(group)?, &signature)
+        .map_err(|_| "The group owner signature could not be verified.".into())
+}
+
+fn sign_group_tombstone(
+    group: &Group,
+    signing_key: &SigningKey,
+) -> Result<GroupTombstone, String> {
+    let owner_device_id = group
+        .owner_device_id
+        .as_deref()
+        .ok_or_else(|| "The group owner information is missing.".to_string())?;
+    let owner_public_key = group
+        .owner_public_key
+        .as_deref()
+        .ok_or_else(|| "The group owner key is missing.".to_string())?;
+    let deleted_at = now_millis();
+    let payload = serde_json::to_vec(&GroupTombstoneProof {
+        domain: "c-lan-group-deletion-v1",
+        group_id: &group.id,
+        owner_device_id,
+        owner_public_key,
+        deleted_at,
+    })
+    .map_err(|_| "Could not create the group deletion notice.".to_string())?;
+    Ok(GroupTombstone {
+        group_id: group.id.clone(),
+        owner_device_id: owner_device_id.to_string(),
+        owner_public_key: owner_public_key.to_string(),
+        deleted_at,
+        signature: encode_hex(&signing_key.sign(&payload).to_bytes()),
+    })
+}
+
+fn validate_group_tombstone(tombstone: &GroupTombstone) -> Result<(), String> {
+    if Uuid::parse_str(&tombstone.group_id).is_err()
+        || Uuid::parse_str(&tombstone.owner_device_id).is_err()
+    {
+        return Err("The group deletion notice is invalid.".into());
+    }
+    let public_key_bytes: [u8; 32] = decode_hex(&tombstone.owner_public_key)?
+        .try_into()
+        .map_err(|_| "The group deletion notice has an invalid owner key.".to_string())?;
+    let verifying_key = VerifyingKey::from_bytes(&public_key_bytes)
+        .map_err(|_| "The group deletion notice has an invalid owner key.".to_string())?;
+    let signature = Signature::from_slice(&decode_hex(&tombstone.signature)?)
+        .map_err(|_| "The group deletion notice has an invalid signature.".to_string())?;
+    let payload = serde_json::to_vec(&GroupTombstoneProof {
+        domain: "c-lan-group-deletion-v1",
+        group_id: &tombstone.group_id,
+        owner_device_id: &tombstone.owner_device_id,
+        owner_public_key: &tombstone.owner_public_key,
+        deleted_at: tombstone.deleted_at,
+    })
+    .map_err(|_| "Could not verify the group deletion notice.".to_string())?;
+    verifying_key
+        .verify(&payload, &signature)
+        .map_err(|_| "The group deletion signature could not be verified.".into())
+}
+
+fn group_matches_tombstone(group: &Group, tombstone: &GroupTombstone) -> bool {
+    if group.id != tombstone.group_id {
+        return false;
+    }
+    let has_owner_metadata = group.owner_device_id.is_some()
+        || group.owner_public_key.is_some()
+        || group.owner_signature.is_some();
+    if !has_owner_metadata {
+        // Legacy unowned groups can be removed by a valid signed deletion notice.
+        return validate_group_tombstone(tombstone).is_ok();
+    }
+    group.owner_device_id.as_deref() == Some(tombstone.owner_device_id.as_str())
+        && group.owner_public_key.as_deref() == Some(tombstone.owner_public_key.as_str())
+        && validate_group_owner_proof(group).is_ok()
+}
+
+fn remove_group_records(data: &mut PersistedData, group_id: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    data.files.retain(|file| {
+        if file.transfer.group_id == group_id {
+            if let Some(path) = &file.source_path {
+                paths.push(path.clone());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    data.messages.retain(|message| message.group_id != group_id);
+    data.groups.retain(|group| group.id != group_id);
+    data.owner_signing_keys.remove(group_id);
+    paths
+}
+
+fn remove_staged_files(data_dir: &Path, paths: Vec<PathBuf>) -> Vec<String> {
+    let Ok(data_dir) = data_dir.canonicalize() else {
+        return vec!["Some cached files could not be removed.".into()];
+    };
+    let mut warnings = Vec::new();
+    for path in paths {
+        let canonical_path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                warnings.push("Some cached files could not be removed.".into());
+                continue;
+            }
+        };
+        if !canonical_path.starts_with(&data_dir) {
+            continue;
+        }
+        if fs::remove_file(canonical_path).is_err() {
+            warnings.push("Some cached files could not be removed.".into());
+        }
+    }
+    warnings.sort();
+    warnings.dedup();
+    warnings
+}
+
 fn key_for_code(code: &str) -> [u8; 32] {
     Sha256::digest(code.as_bytes()).into()
 }
@@ -1832,7 +2378,9 @@ fn safe_relative_path(path: &str) -> Option<String> {
 mod tests {
     use super::{
         decrypt_join_decision, encrypt_join_decision, normalize_code, random_secret,
-        safe_relative_path, Group, JoinRequestPacket,
+        random_signing_key, remove_group_records, safe_relative_path, sign_group_metadata,
+        sign_group_tombstone, validate_group_owner_proof, validate_group_tombstone, ChatMessage,
+        FileTransfer, Group, JoinRequestPacket, PersistedData, StoredFile,
     };
 
     #[test]
@@ -1869,6 +2417,9 @@ mod tests {
             name: "Test group".into(),
             code: "0123456789ABCDEF0123456789ABCDEF".into(),
             created_at: 1,
+            owner_device_id: None,
+            owner_public_key: None,
+            owner_signature: None,
         };
         let packet = encrypt_join_decision(&request, true, Some(&group)).unwrap();
         let decision =
@@ -1876,6 +2427,106 @@ mod tests {
         assert!(decision.approved);
         assert_eq!(decision.group.unwrap().code, group.code);
         assert!(decrypt_join_decision(&packet, "different-request", &secret).is_err());
+    }
+
+    #[test]
+    fn verifies_group_owner_and_deletion_signatures() {
+        let signing_key = random_signing_key();
+        let mut group = Group {
+            id: "31c1c43d-f05d-43e0-a8af-23b94f8c4041".into(),
+            name: "Test group".into(),
+            code: "0123456789ABCDEF0123456789ABCDEF".into(),
+            created_at: 1,
+            owner_device_id: Some("c966a24a-253f-4f4a-9ee9-0f1a3e18b842".into()),
+            owner_public_key: Some(super::encode_hex(
+                signing_key.verifying_key().as_bytes(),
+            )),
+            owner_signature: None,
+        };
+        group.owner_signature = Some(sign_group_metadata(&group, &signing_key).unwrap());
+        validate_group_owner_proof(&group).unwrap();
+
+        let tombstone = sign_group_tombstone(&group, &signing_key).unwrap();
+        validate_group_tombstone(&tombstone).unwrap();
+        assert!(super::group_matches_tombstone(&group, &tombstone));
+
+        let mut changed_group = group;
+        changed_group.name = "Renamed group".into();
+        assert!(validate_group_owner_proof(&changed_group).is_err());
+
+        let mut changed_tombstone = tombstone;
+        changed_tombstone.group_id = "0e8b61bd-c155-4bdb-93a7-d26d3d9b8cb3".into();
+        assert!(validate_group_tombstone(&changed_tombstone).is_err());
+    }
+
+    #[test]
+    fn removes_group_history_and_transfer_records() {
+        let group_id = "31c1c43d-f05d-43e0-a8af-23b94f8c4041".to_string();
+        let mut data = PersistedData::default();
+        data.groups.push(Group {
+            id: group_id.clone(),
+            name: "Test group".into(),
+            code: "0123456789ABCDEF0123456789ABCDEF".into(),
+            created_at: 1,
+            owner_device_id: None,
+            owner_public_key: None,
+            owner_signature: None,
+        });
+        data.messages.push(ChatMessage {
+            id: "message-1".into(),
+            group_id: group_id.clone(),
+            sender_id: "device-1".into(),
+            sender_name: "Device".into(),
+            body: "Hello".into(),
+            sent_at: 1,
+        });
+        data.files.push(StoredFile {
+            transfer: FileTransfer {
+                id: "file-1".into(),
+                group_id: group_id.clone(),
+                sender_id: "device-1".into(),
+                name: "file.txt".into(),
+                relative_path: "file.txt".into(),
+                size: 1,
+                sha256: "00".into(),
+                downloaded: false,
+                sent_at: 1,
+            },
+            source_path: None,
+        });
+        data.owner_signing_keys
+            .insert(group_id.clone(), "owner-key".into());
+
+        assert!(remove_group_records(&mut data, &group_id).is_empty());
+        assert!(data.groups.is_empty());
+        assert!(data.messages.is_empty());
+        assert!(data.files.is_empty());
+        assert!(data.owner_signing_keys.is_empty());
+    }
+
+    #[test]
+    fn loads_groups_created_before_owner_metadata() {
+        let data: PersistedData = serde_json::from_str(
+            r#"{
+                "deviceId":"c966a24a-253f-4f4a-9ee9-0f1a3e18b842",
+                "profile":null,
+                "groups":[{
+                    "id":"31c1c43d-f05d-43e0-a8af-23b94f8c4041",
+                    "name":"Legacy group",
+                    "code":"0123456789ABCDEF0123456789ABCDEF",
+                    "createdAt":1
+                }],
+                "messages":[],
+                "files":[]
+            }"#,
+        )
+        .unwrap();
+
+        assert!(data.groups[0].owner_device_id.is_none());
+        assert!(data.groups[0].owner_public_key.is_none());
+        assert!(data.groups[0].owner_signature.is_none());
+        assert!(data.owner_signing_keys.is_empty());
+        assert!(data.group_tombstones.is_empty());
     }
 }
 

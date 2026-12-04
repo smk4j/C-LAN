@@ -29,6 +29,8 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - uses: gradle/actions/setup-gradle@v6
+
       - uses: android-actions/setup-android@v4
         with:
           packages: ''
@@ -46,14 +48,18 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
       - run: npm ci
 
-      - name: Build arm64 debug APK
-        run: npm run tauri -- android build --apk --debug --target aarch64 --ci
+      - name: Build arm64 unsigned release APK
+        run: npm run tauri -- android build --apk --target aarch64 --ci
 
       - uses: actions/upload-artifact@v4
         with:
-          name: C-LAN-android-arm64-debug
+          name: C-LAN-android-arm64-release-unsigned
           path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           overwrite: true
@@ -72,7 +78,10 @@ jobs:
             );
             const previousArtifacts = artifacts.filter(
               (artifact) =>
-                artifact.name === 'C-LAN-android-arm64-debug' &&
+                [
+                  'C-LAN-android-arm64-release-unsigned',
+                  'C-LAN-android-arm64-debug',
+                ].includes(artifact.name) &&
                 !artifact.expired &&
                 artifact.workflow_run?.id !== Number(context.runId)
             );

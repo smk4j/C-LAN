@@ -1,7 +1,7 @@
 mod network;
 
 use network::{
-    ChatMessage, DeviceProfile, FileTransfer, Group, LanService, Snapshot,
+    ChatMessage, ClipboardEntry, DeviceProfile, FileTransfer, Group, LanService, Snapshot,
 };
 use tauri::{Manager, State};
 
@@ -18,6 +18,20 @@ fn save_profile(service: State<'_, LanService>, name: String) -> Result<DevicePr
 #[tauri::command]
 fn create_group(service: State<'_, LanService>, name: String) -> Result<Group, String> {
     service.create_group(name)
+}
+
+#[tauri::command]
+fn claim_legacy_group(service: State<'_, LanService>, group_id: String) -> Result<Group, String> {
+    service.claim_legacy_group(group_id)
+}
+
+#[tauri::command]
+fn delete_group(
+    service: State<'_, LanService>,
+    group_id: String,
+    confirm_name: String,
+) -> Result<Vec<String>, String> {
+    service.delete_group(group_id, confirm_name)
 }
 
 #[tauri::command]
@@ -72,10 +86,36 @@ fn export_file(
     service.export_file(file_id, destination)
 }
 
+#[tauri::command]
+fn save_clipboard_entry(
+    service: State<'_, LanService>,
+    kind: String,
+    text: Option<String>,
+    image: Option<String>,
+) -> Result<ClipboardEntry, String> {
+    service.save_clipboard_entry(kind, text, image)
+}
+
+#[tauri::command]
+fn get_clipboard_entries(service: State<'_, LanService>) -> Result<Vec<ClipboardEntry>, String> {
+    service.get_clipboard_entries()
+}
+
+#[tauri::command]
+fn remove_clipboard_entry(service: State<'_, LanService>, id: String) -> Result<(), String> {
+    service.remove_clipboard_entry(id)
+}
+
+#[tauri::command]
+fn clear_clipboard_entries(service: State<'_, LanService>) -> Result<(), String> {
+    service.clear_clipboard_entries()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let service = LanService::new(app.handle().clone()).map_err(std::io::Error::other)?;
             service.start().map_err(std::io::Error::other)?;
@@ -86,6 +126,8 @@ pub fn run() {
             get_snapshot,
             save_profile,
             create_group,
+            claim_legacy_group,
+            delete_group,
             join_group,
             request_group_join,
             approve_join_request,
@@ -93,7 +135,11 @@ pub fn run() {
             send_message,
             save_note,
             share_files,
-            export_file
+            export_file,
+            save_clipboard_entry,
+            get_clipboard_entries,
+            remove_clipboard_entry,
+            clear_clipboard_entries
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

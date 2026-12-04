@@ -6,10 +6,12 @@ C-LAN is a lightweight Tauri 2 app for private local-network group chat and file
 
 - Device profile and stable, randomly generated local device ID (not a motherboard or BIOS identifier).
 - Personal notes and groups, persisted in the app data folder.
+- Personal clipboard that captures copied text and images on the device into a saved list ("My clipboard").
 - UDP LAN discovery, invite-code joining with compact copyable codes and scannable invite QR codes, and nearby-group join requests that can be shown as a QR code for host approval.
 - Group messages and file/folder sharing over direct TCP connections, encrypted with ChaCha20-Poly1305 using the invite code.
 - Approved nearby joins exchange group access over an ephemeral X25519 + ChaCha20-Poly1305 channel.
 - Messages and file offers are retained locally and synchronized when group members reconnect. A group member holding a local copy of a shared file must be online to transfer it.
+- Groups created with owner metadata can be deleted by their creator. A signed LAN notice removes the group from online members; supported offline devices can receive the retained notice when they reconnect to a device carrying it. This also removes the group's C-LAN history and cached files, but not files already exported elsewhere. Older groups without creator metadata can be claimed on this device from Group settings to enable deletion.
 - Received files are checked against their SHA-256 digest and can be saved to a user-selected location.
 - Minimal dark and light themes.
 
@@ -17,7 +19,7 @@ C-LAN has no cloud service or relay. Devices need to be on a LAN that permits UD
 
 ## Platform status
 
-GitHub Actions builds an installable arm64 debug APK, an Apple Silicon macOS DMG, and x64 Windows installers on pushes to `main`; each workflow can also be started manually. A successful build replaces older artifacts for that platform, while workflow run history remains available. Failed builds leave the last successful artifact in place. Download the current packages from the latest successful workflow run. Desktop installers are not code-signed, so macOS or Windows may show an unsigned-app warning. Android support still needs device testing, including camera access, local-network permissions, and file-picker behavior.
+GitHub Actions builds an unsigned arm64 release APK, an Apple Silicon macOS DMG, and x64 Windows installers on pushes to `main`; each workflow can also be started manually. The APK is not installable until it is signed. A successful build replaces older artifacts for that platform, while workflow run history remains available. Failed builds leave the last successful artifact in place. Download the current packages from the latest successful workflow run. Desktop installers are not code-signed, so macOS or Windows may show an unsigned-app warning. Android support still needs device testing, including camera access, local-network permissions, and file-picker behavior.
 
 ## Development
 

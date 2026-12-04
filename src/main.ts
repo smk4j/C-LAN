@@ -1,6 +1,8 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { Image as TauriImage } from "@tauri-apps/api/image";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { writeText, readText, readImage, writeImage } from "@tauri-apps/plugin-clipboard-manager";
 import QRCode from "qrcode";
 import QrScanner from "qr-scanner";
 
@@ -14,6 +16,9 @@ type Group = {
   name: string;
   code: string;
   createdAt: number;
+  ownerDeviceId: string | null;
+  ownerPublicKey: string | null;
+  ownerSignature: string | null;
 };
 
 type Message = {
@@ -41,6 +46,16 @@ type ConversationItem =
   | { kind: "message"; id: string; sentAt: number; message: Message }
   | { kind: "file"; id: string; sentAt: number; file: FileTransfer };
 
+type SearchResult = {
+  itemId: string;
+  groupId: string;
+  groupName: string;
+  sentAt: number;
+  kind: "message" | "file";
+  title: string;
+  detail: string;
+};
+
 type NearbyGroup = {
   id: string;
   name: string;
@@ -54,6 +69,21 @@ type PendingJoinRequest = {
   deviceName: string;
 };
 
+type OnlineMember = {
+  groupId: string;
+  deviceId: string;
+  name: string;
+  isLocal: boolean;
+};
+
+type ClipboardEntry = {
+  id: string;
+  kind: string;
+  text: string | null;
+  image: string | null;
+  createdAt: number;
+};
+
 type Snapshot = {
   deviceId: string;
   profile: Profile | null;
@@ -62,6 +92,7 @@ type Snapshot = {
   files: FileTransfer[];
   nearbyGroups: NearbyGroup[];
   pendingJoinRequests: PendingJoinRequest[];
+  onlineMembers: OnlineMember[];
   onlinePeers: number;
 };
 
@@ -72,6 +103,7 @@ type AppState = {
   files: FileTransfer[];
   nearbyGroups: NearbyGroup[];
   pendingJoinRequests: PendingJoinRequest[];
+  onlineMembers: OnlineMember[];
   onlinePeers: number;
   deviceId: string;
   activeRoomId: string | null;
@@ -116,6 +148,7 @@ let state: AppState = {
   files: [],
   nearbyGroups: [],
   pendingJoinRequests: [],
+  onlineMembers: [],
   onlinePeers: 0,
   deviceId: "",
   activeRoomId: null,
@@ -128,9 +161,14 @@ let modal:
   | "scan-join"
   | "scan-request"
   | "device-name"
+  | "search"
+  | "members"
+  | "group-settings"
+  | "confirm-delete-group"
   | "invite-qr"
   | "join-request-qr"
   | null = null;
+let personalView: "messages" | "clipboard" = "messages";
 let inviteQrCode = "";
 let inviteQrDataUrl = "";
 let inviteQrGroupName = "";
@@ -141,6 +179,12 @@ let qrScanner: QrScanner | null = null;
 let qrScanHandling = false;
 let toastMessage = "";
 let toastTimer = 0;
+let searchQuery = "";
+let searchGroupId: string | null = null;
+let memberDialogGroupId: string | null = null;
+let groupSettingsGroupId: string | null = null;
+let deleteGroupId: string | null = null;
+let clipboardEntries: ClipboardEntry[] = [];
 
 function applySnapshot(snapshot: Snapshot): void {
   state.profile = snapshot.profile;
@@ -149,8 +193,21 @@ function applySnapshot(snapshot: Snapshot): void {
   state.files = snapshot.files;
   state.nearbyGroups = snapshot.nearbyGroups;
   state.pendingJoinRequests = snapshot.pendingJoinRequests;
+  state.onlineMembers = snapshot.onlineMembers;
   state.onlinePeers = snapshot.onlinePeers;
   state.deviceId = snapshot.deviceId;
+  if (
+    (modal === "group-settings" && !state.rooms.some((room) => room.id === groupSettingsGroupId)) ||
+    (modal === "confirm-delete-group" && !state.rooms.some((room) => room.id === deleteGroupId)) ||
+    (modal === "members" && !state.rooms.some((room) => room.id === memberDialogGroupId)) ||
+    (modal === "scan-request" && !state.rooms.some((room) => room.id === scanGroupId))
+  ) {
+    modal = null;
+    groupSettingsGroupId = null;
+    deleteGroupId = null;
+    memberDialogGroupId = null;
+    scanGroupId = null;
+  }
   if (!state.rooms.some((room) => room.id === state.activeRoomId)) {
     state.activeRoomId = null;
   }
@@ -167,6 +224,158 @@ async function invokeBackend<T>(
   args?: Record<string, unknown>,
 ): Promise<T> {
   return invoke<T>(command, args);
+}
+
+let lastSeenClipboardText: string | null = null;
+let lastSeenClipboardImageSig: string | null = null;
+let clipboardPollTimer = 0;
+let clipboardPollTick = 0;
+
+function clipboardImageSignature(rgba: Uint8Array, width: number, height: number): string {
+  let hash = 2166136261;
+  const step = Math.max(1, Math.floor(rgba.length / 4096));
+  for (let index = 0; index < rgba.length; index += step) {
+    hash ^= rgba[index];
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${width}x${height}:${rgba.length}:${hash >>> 0}`;
+}
+
+async function refreshClipboardEntries(): Promise<void> {
+  clipboardEntries = await invokeBackend<ClipboardEntry[]>("get_clipboard_entries");
+}
+
+function stopClipboardPolling(): void {
+  if (clipboardPollTimer) {
+    window.clearInterval(clipboardPollTimer);
+    clipboardPollTimer = 0;
+  }
+}
+
+function startClipboardPolling(): void {
+  stopClipboardPolling();
+  clipboardPollTick = 0;
+  clipboardPollTimer = window.setInterval(() => {
+    if (personalView !== "clipboard" || state.activeRoomId !== null || modal !== null) return;
+    clipboardPollTick += 1;
+    const textOnly = clipboardPollTick % 6 !== 0;
+    void captureMyClipboard({ silent: true, textOnly })
+      .then((saved) => {
+        if (saved) render();
+      })
+      .catch((error: unknown) => {
+        console.error("Could not poll the system clipboard.", error);
+      });
+  }, 1500);
+}
+
+async function saveClipboardText(text: string): Promise<boolean> {
+  const existing = clipboardEntries.find((entry) => entry.kind === "text" && entry.text === text);
+  if (existing) return false;
+  await invokeBackend<ClipboardEntry>("save_clipboard_entry", { kind: "text", text, image: null });
+  await refreshClipboardEntries();
+  return true;
+}
+
+async function saveClipboardImage(dataUrl: string): Promise<boolean> {
+  const existing = clipboardEntries.find((entry) => entry.kind === "image" && entry.image === dataUrl);
+  if (existing) return false;
+  await invokeBackend<ClipboardEntry>("save_clipboard_entry", { kind: "image", text: null, image: dataUrl });
+  await refreshClipboardEntries();
+  return true;
+}
+
+async function rgbaToDataUrl(rgba: Uint8Array, width: number, height: number): Promise<string> {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) return "";
+  context.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+  return canvas.toDataURL("image/png");
+}
+
+async function dataUrlToRgba(dataUrl: string): Promise<{ rgba: Uint8Array; width: number; height: number }> {
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const element = new Image();
+    element.onload = () => resolve(element);
+    element.onerror = () => reject(new Error("Could not read the saved clipboard image."));
+    element.src = dataUrl;
+  });
+  const canvas = document.createElement("canvas");
+  canvas.width = image.width;
+  canvas.height = image.height;
+  const context = canvas.getContext("2d");
+  if (!context) {
+    throw new Error("Could not prepare the clipboard image.");
+  }
+  context.drawImage(image, 0, 0);
+  const pixels = context.getImageData(0, 0, image.width, image.height).data;
+  return { rgba: new Uint8Array(pixels), width: image.width, height: image.height };
+}
+
+async function captureMyClipboard(
+  options: { silent?: boolean; textOnly?: boolean } = {},
+): Promise<boolean> {
+  const silent = options.silent === true;
+  const textOnly = options.textOnly === true;
+  try {
+    const text = await readText();
+    if (text) {
+      const unchanged = text === lastSeenClipboardText;
+      lastSeenClipboardText = text;
+      if (silent && unchanged) {
+        return false;
+      }
+      const saved = await saveClipboardText(text);
+      if (!silent) {
+        showToast(saved ? "Clipboard text saved." : "That text is already in your clipboard.");
+      }
+      return saved;
+    }
+    lastSeenClipboardText = "";
+  } catch (error) {
+    console.error("Could not read the device clipboard text.", error);
+    if (!silent) {
+      showToast("Couldn't read the system clipboard text.");
+      return false;
+    }
+  }
+
+  if (textOnly) {
+    return false;
+  }
+
+  try {
+    const image = await readImage();
+    const rgba = await image.rgba();
+    const size = await image.size();
+    const signature = clipboardImageSignature(rgba, size.width, size.height);
+    const unchanged = signature === lastSeenClipboardImageSig;
+    lastSeenClipboardImageSig = signature;
+    if (silent && unchanged) {
+      return false;
+    }
+    const dataUrl = await rgbaToDataUrl(rgba, size.width, size.height);
+    if (dataUrl) {
+      const saved = await saveClipboardImage(dataUrl);
+      if (!silent) {
+        showToast(saved ? "Clipboard image saved." : "That image is already in your clipboard.");
+      }
+      return saved;
+    }
+  } catch (error) {
+    console.error("Could not read the device clipboard image.", error);
+    if (!silent) {
+      showToast("Couldn't read the system clipboard image.");
+      return false;
+    }
+  }
+
+  if (!silent) {
+    showToast("No text or image found in the system clipboard.");
+  }
+  return false;
 }
 
 function escapeHtml(value: string): string {
@@ -197,10 +406,13 @@ function icon(name: string, size = 20): string {
     folder: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9h18"/>',
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/>',
     copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
+    clipboard: '<rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6m-6 4h6"/>',
     lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
     close: '<path d="m18 6-12 12M6 6l12 12"/>',
     chevron: '<path d="m9 18 6-6-6-6"/>',
     message: '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
+    search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
+    trash: '<path d="M3 6h18M8 6V4h8v2m-11 0 1 14h10l1-14M10 11v5m4-5v5"/>',
     monitor: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
     "collapse-panel": '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18m7-12-3 3 3 3"/>',
     qr: '<path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM19 14h2m-7 4v3m5-3v3"/>',
@@ -262,10 +474,6 @@ function formatBytes(bytes: number): string {
     unit += 1;
   }
   return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
-}
-
-function compactInviteCode(code: string): string {
-  return code.length > 10 ? `${code.slice(0, 4)}…${code.slice(-4)}` : code;
 }
 
 function errorText(error: unknown): string {
@@ -479,6 +687,13 @@ function joinRequests(): string {
   `;
 }
 
+function searchButton(groupId?: string): string {
+  if (groupId) {
+    return `<button class="icon-button search-button" data-action="open-group-search" data-group-id="${escapeHtml(groupId)}" aria-label="Search messages and files in this group" title="Search this group">${icon("search", 17)}</button>`;
+  }
+  return `<button class="icon-button search-button" data-action="open-search" aria-label="Search messages and files" title="Search messages and files">${icon("search", 17)}</button>`;
+}
+
 function sidebar(): string {
   const name = state.profile?.name ?? "This device";
   const toggleLabel = sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
@@ -492,8 +707,11 @@ function sidebar(): string {
       <div class="network-pill"><span class="status-dot"></span><span>${state.onlinePeers} ${state.onlinePeers === 1 ? "PEER" : "PEERS"} ONLINE</span></div>
       <div class="sidebar-menu-heading">Menu</div>
       <nav class="navigation" aria-label="Main navigation">
-        <button class="nav-link ${state.activeRoomId === null ? "is-active" : ""}" data-action="open-home" aria-label="My messages" title="My messages">
+        <button class="nav-link ${state.activeRoomId === null && personalView === "messages" ? "is-active" : ""}" data-action="open-home" aria-label="My messages" title="My messages">
           ${icon("home")}<span>My messages</span>
+        </button>
+        <button class="nav-link ${personalView === "clipboard" ? "is-active" : ""}" data-action="open-my-clipboard" aria-label="My clipboard" title="My clipboard">
+          ${icon("clipboard", 17)}<span>My clipboard</span>
         </button>
         <div class="nav-section-heading"><p class="nav-label">GROUPS <span>${state.rooms.length}</span></p><div class="nav-section-actions"><button class="icon-button small" data-action="join" aria-label="Join a group" title="Join a group">${icon("users", 16)}</button><button class="icon-button small" data-action="create" aria-label="Create a group" title="Create a group">${icon("plus", 17)}</button></div></div>
         <div class="room-list">${roomList()}</div>
@@ -520,7 +738,7 @@ function homeContent(): string {
     <section class="content-panel">
       <header class="topbar">
         <div><p class="eyebrow">PERSONAL SPACE</p><h1>My messages</h1></div>
-        <div class="topbar-actions"><span class="local-badge">${icon("lock", 14)} Only on this device</span>${themeToggle(false, true, "mobile-theme-toggle")}</div>
+        <div class="topbar-actions"><span class="local-badge">${icon("lock", 14)} Only on this device</span>${searchButton()}${themeToggle(false, true, "mobile-theme-toggle")}</div>
       </header>
       <div class="home-scroll">
         <section class="welcome-card">
@@ -555,6 +773,65 @@ function homeContent(): string {
   `;
 }
 
+function clipboardContent(): string {
+  return `
+    <section class="content-panel">
+      <header class="topbar">
+        <div><p class="eyebrow">PERSONAL SPACE</p><h1>My clipboard</h1></div>
+        <div class="topbar-actions"><span class="local-badge">${icon("lock", 14)} Only on this device</span><button class="icon-button" data-action="capture-clipboard" aria-label="Import from system clipboard" title="Import from system clipboard">${icon("clipboard", 16)}</button><button class="button button-secondary" data-action="clear-clipboard-entries">${icon("trash", 15)} Clear</button>${themeToggle(false, true, "mobile-theme-toggle")}</div>
+      </header>
+      <div class="home-scroll">
+        ${clipboardEntriesMarkup()}
+      </div>
+    </section>
+  `;
+}
+
+function clipboardEntryRowMarkup(entry: ClipboardEntry): string {
+  const label = entry.kind === "image" ? "Clipboard image" : (entry.text ?? "Clipboard item");
+  const preview = entry.kind === "image" ? "" : (entry.text ?? "");
+  const avatarSource = entry.kind === "image" ? "" : (entry.text ?? "").trim().split(/\s+/)[0] ?? "";
+  const avatar = entry.kind === "image"
+    ? `<img class="clipboard-thumb" src="${escapeHtml(entry.image ?? "")}" alt="Clipboard image" />`
+    : escapeHtml(initials(avatarSource));
+  const body = entry.kind === "image"
+    ? `<img class="clipboard-image" src="${escapeHtml(entry.image ?? "")}" alt="Clipboard image" />`
+    : `<p>${escapeHtml(preview)}</p>`;
+  const localNote = entry.kind === "image" ? "Image copied to this device" : "Copied to this device";
+  const copyButton =
+    (entry.kind === "text" && entry.text) || (entry.kind === "image" && entry.image)
+      ? `<button class="icon-button small" data-action="copy-clipboard-entry" data-entry-id="${escapeHtml(entry.id)}" aria-label="Copy clipboard item again" title="Copy again">${icon("copy", 14)}</button>`
+      : "";
+  const removeButton = `<button class="icon-button small" data-action="remove-clipboard-entry" data-entry-id="${escapeHtml(entry.id)}" aria-label="Remove clipboard item" title="Remove">${icon("close", 14)}</button>`;
+  return `
+            <article class="clipboard-row" data-item-id="${escapeHtml(entry.id)}">
+              <div class="message-avatar">${avatar}</div>
+              <div class="message-content"><div class="message-meta"><strong>${escapeHtml(label)}</strong><time>${new Date(entry.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></div>${body}<span class="message-local">${localNote}</span></div>
+              <div class="clipboard-row-actions">
+                ${copyButton}
+                ${removeButton}
+              </div>
+            </article>`;
+}
+
+function clipboardEntriesMarkup(): string {
+  if (!clipboardEntries.length) {
+    return `
+      <div class="empty-chat">
+        <div class="empty-chat-icon">${icon("clipboard", 23)}</div>
+        <h3>Your clipboard is empty</h3>
+        <p>Copy something on this device and it will show up here.</p>
+      </div>
+    `;
+  }
+  const entries = clipboardEntries.map((entry) => clipboardEntryRowMarkup(entry));
+  return `
+    <div class="message-list">
+      ${entries.join("")}
+    </div>
+  `;
+}
+
 function messageList(messages: Message[], selfChat = false): string {
   if (!messages.length) {
     return `
@@ -570,7 +847,7 @@ function messageList(messages: Message[], selfChat = false): string {
       ${messages
         .map(
           (message) => `
-            <article class="message-row">
+            <article class="message-row" data-item-id="${escapeHtml(message.id)}">
               <div class="message-avatar">${escapeHtml(initials(message.senderName) || "D")}</div>
               <div class="message-content"><div class="message-meta"><strong>${escapeHtml(message.senderName)}</strong><time>${new Date(message.sentAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></div><p>${escapeHtml(message.body)}</p><span class="message-local">${selfChat ? "Saved on this device" : "LAN group message"}</span></div>
             </article>
@@ -640,7 +917,7 @@ function conversationList(messages: Message[], files: FileTransfer[]): string {
                 }
               </div>`;
           return `
-            <article class="conversation-row ${isOwn ? "is-own" : "is-other"}">
+            <article class="conversation-row ${isOwn ? "is-own" : "is-other"}" data-item-id="${escapeHtml(item.id)}">
               ${avatar}
               <div class="conversation-bubble ${isMessage ? "" : "file-bubble"}">
                 <div class="message-meta"><strong>${escapeHtml(senderName)}</strong><time>${time}</time></div>
@@ -654,23 +931,103 @@ function conversationList(messages: Message[], files: FileTransfer[]): string {
   `;
 }
 
+function searchResultsMarkup(query: string): string {
+  const term = query.trim().toLocaleLowerCase();
+  if (!term) {
+    return `<p class="search-empty">${searchGroupId ? "Search messages and shared file names in this group." : "Search across messages and shared file names."}</p>`;
+  }
+
+  const groupNames = new Map(state.rooms.map((room) => [room.id, room.name]));
+  const results: SearchResult[] = [
+    ...state.messages.filter((message) => !searchGroupId || message.groupId === searchGroupId).flatMap((message) => {
+      const groupName =
+        message.groupId === "self"
+          ? "My messages"
+          : (groupNames.get(message.groupId) ?? "Group");
+      const searchText =
+        `${message.body} ${message.senderName} ${searchGroupId ? "" : groupName}`.toLocaleLowerCase();
+      return searchText.includes(term)
+        ? [
+            {
+              itemId: message.id,
+              groupId: message.groupId,
+              groupName,
+              sentAt: message.sentAt,
+              kind: "message" as const,
+              title: message.body,
+              detail: `Message · ${message.senderName}`,
+            },
+          ]
+        : [];
+    }),
+    ...state.files.filter((file) => !searchGroupId || file.groupId === searchGroupId).flatMap((file) => {
+      const groupName = groupNames.get(file.groupId) ?? "Group";
+      const searchText =
+        `${file.name} ${file.relativePath} ${searchGroupId ? "" : groupName}`.toLocaleLowerCase();
+      return searchText.includes(term)
+        ? [
+            {
+              itemId: file.id,
+              groupId: file.groupId,
+              groupName,
+              sentAt: file.sentAt,
+              kind: "file" as const,
+              title: file.relativePath,
+              detail: `Shared file · ${formatBytes(file.size)}`,
+            },
+          ]
+        : [];
+    }),
+  ].sort((first, second) => second.sentAt - first.sentAt || first.itemId.localeCompare(second.itemId));
+  const visibleResults = results.slice(0, 100);
+  if (!visibleResults.length) {
+    return `<p class="search-empty">No messages or files match “${escapeHtml(query.trim())}”.</p>`;
+  }
+
+  return `
+    <p class="search-result-count">${results.length > visibleResults.length ? `Showing ${visibleResults.length} of ${results.length} results` : `${results.length} ${results.length === 1 ? "result" : "results"}`}</p>
+    <div class="search-result-list">
+      ${visibleResults
+        .map((result) => {
+          const time = new Date(result.sentAt).toLocaleString([], {
+            month: "short",
+            day: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
+          });
+          return `<button class="search-result" data-action="open-search-result" data-room-id="${escapeHtml(result.groupId)}" data-item-id="${escapeHtml(result.itemId)}" aria-label="Open ${result.kind} in ${escapeHtml(result.groupName)}">
+            <span class="search-result-icon">${icon(result.kind === "message" ? "message" : "paperclip", 17)}</span>
+            <span class="search-result-copy"><strong>${escapeHtml(result.title)}</strong><small>${escapeHtml(result.groupName)} · ${escapeHtml(result.detail)} · ${escapeHtml(time)}</small></span>
+          </button>`;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
 function groupContent(room: Group): string {
   const messages = state.messages.filter((message) => message.groupId === room.id);
   const files = state.files.filter((file) => file.groupId === room.id);
+  const memberCount = state.onlineMembers.filter((member) => member.groupId === room.id).length;
   return `
     <section class="content-panel">
       <header class="topbar group-topbar">
-        <div class="group-title-wrap"><div class="room-avatar room-avatar-large">${escapeHtml(initials(room.name) || "G")}</div><div><p class="eyebrow">LOCAL GROUP</p><h1>${escapeHtml(room.name)}</h1></div></div>
+        <div class="group-title-wrap">
+          <div class="room-avatar room-avatar-large">${escapeHtml(initials(room.name) || "G")}</div>
+          <div><p class="eyebrow">LOCAL GROUP</p><h1>${escapeHtml(room.name)}</h1></div>
+          <button class="member-count-button" data-action="show-members" data-group-id="${escapeHtml(room.id)}" aria-label="View ${memberCount} devices online in ${escapeHtml(room.name)}" title="View online members">${icon("users", 15)}<span>${memberCount}<span class="member-count-suffix"> online</span></span></button>
+        </div>
         <div class="topbar-actions">
-          ${themeToggle(false, true, "mobile-theme-toggle")}
-          <div class="invite-actions">
-            <button class="invite-chip" data-action="copy-code" data-code="${escapeHtml(room.code)}" aria-label="Copy group invite code" title="Copy invite code">${icon("copy", 15)}<strong>${escapeHtml(compactInviteCode(room.code))}</strong></button>
-            <button class="icon-button invite-qr-button" data-action="show-invite-qr" data-group-id="${escapeHtml(room.id)}" aria-label="Show group invite QR code" title="Show QR code">${icon("qr", 17)}</button>
-            <button class="icon-button invite-qr-button" data-action="scan-join-request" data-group-id="${escapeHtml(room.id)}" aria-label="Scan a join request QR code" title="Scan a join request">${icon("scan", 17)}</button>
+          <div class="group-toolbar-actions">
+            ${searchButton(room.id)}
+            <button class="icon-button" data-action="show-invite-qr" data-group-id="${escapeHtml(room.id)}" aria-label="Show group invite QR code" title="Show QR code">${icon("qr", 17)}</button>
+            <button class="icon-button" data-action="scan-join-request" data-group-id="${escapeHtml(room.id)}" aria-label="Scan a join request QR code" title="Scan a join request">${icon("scan", 17)}</button>
+            <button class="icon-button group-settings-button" data-action="open-group-settings" data-group-id="${escapeHtml(room.id)}" aria-label="Group settings" title="Group settings">${icon("settings", 17)}</button>
           </div>
+          ${themeToggle(false, true, "mobile-theme-toggle")}
         </div>
       </header>
-      <div class="group-scroll">
+      <div class="group-scroll" data-room-id="${escapeHtml(room.id)}">
         <div class="group-preview-banner">${icon("lock", 15)} <span>Messages and files are encrypted with this group's invite code.</span></div>
         ${conversationList(messages, files)}
       </div>
@@ -690,6 +1047,104 @@ function composer(roomId: string, placeholder: string): string {
 
 function dialog(): string {
   if (!modal) return "";
+  if (modal === "members") {
+    const group = state.rooms.find((room) => room.id === memberDialogGroupId);
+    if (!group) return "";
+    const members = state.onlineMembers.filter((member) => member.groupId === group.id);
+    return `
+      <div class="modal-backdrop" data-action="dismiss-modal">
+        <section class="modal members-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <button class="icon-button modal-close" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button>
+          <div class="modal-icon">${icon("users", 21)}</div>
+          <p class="eyebrow">GROUP PRESENCE</p>
+          <h2 id="modal-title">${escapeHtml(group.name)}</h2>
+          <p class="modal-copy">${members.length} ${members.length === 1 ? "device is" : "devices are"} online in this group.</p>
+          <div class="member-list">
+            ${members
+              .map(
+                (member) => `<div class="member-row">
+                  <span class="member-avatar">${escapeHtml(initials(member.name) || "D")}</span>
+                  <span class="member-details"><strong>${escapeHtml(member.name)}${member.isLocal ? " (You)" : ""}</strong><small>${member.isLocal ? "This device" : "Online now"}</small></span>
+                  <span class="member-online-dot" aria-label="Online"></span>
+                </div>`,
+              )
+              .join("")}
+          </div>
+          <p class="member-list-note">Only devices currently visible on this local network are listed. Offline members are not tracked.</p>
+        </section>
+      </div>
+    `;
+  }
+  if (modal === "group-settings") {
+    const group = state.rooms.find((room) => room.id === groupSettingsGroupId);
+    if (!group) return "";
+    const isOwner =
+      group.ownerDeviceId === state.deviceId &&
+      group.ownerPublicKey !== null &&
+      group.ownerSignature !== null;
+    const isLegacyUnowned =
+      !group.ownerDeviceId && !group.ownerPublicKey && !group.ownerSignature;
+    return `
+      <div class="modal-backdrop" data-action="dismiss-modal">
+        <section class="modal group-settings-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <button class="icon-button modal-close" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button>
+          <div class="modal-icon">${icon("settings", 21)}</div>
+          <p class="eyebrow">GROUP SETTINGS</p>
+          <h2 id="modal-title">${escapeHtml(group.name)}</h2>
+          <div class="group-settings-actions">
+            <button class="group-settings-action" data-action="copy-code" data-code="${escapeHtml(group.code)}"><span>${icon("copy", 18)}</span><span><strong>Copy invite code</strong><small>Share this group code</small></span></button>
+            ${
+              isOwner
+                ? `<button class="group-settings-action is-danger" data-action="confirm-delete-group" data-group-id="${escapeHtml(group.id)}"><span>${icon("trash", 18)}</span><span><strong>Delete group</strong><small>Remove this group and its local history</small></span></button>`
+                : isLegacyUnowned
+                  ? `<button class="group-settings-action" data-action="claim-legacy-group" data-group-id="${escapeHtml(group.id)}"><span>${icon("key", 18)}</span><span><strong>Enable deletion for this group</strong><small>This older group has no owner info. Claim it on this device to enable deletion.</small></span></button>`
+                  : `<p class="group-settings-note">Only the device that created this group can delete it.</p>`
+            }
+          </div>
+        </section>
+      </div>
+    `;
+  }
+  if (modal === "confirm-delete-group") {
+    const group = state.rooms.find((room) => room.id === deleteGroupId);
+    if (!group) return "";
+    return `
+      <div class="modal-backdrop" data-action="dismiss-modal">
+        <section class="modal delete-group-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <button class="icon-button modal-close" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button>
+          <div class="modal-icon is-danger">${icon("trash", 21)}</div>
+          <p class="eyebrow">IRREVERSIBLE ACTION</p>
+          <h2 id="modal-title">Delete ${escapeHtml(group.name)}?</h2>
+          <p class="modal-copy">This removes the group and its C-LAN messages and file records here. Online members receive a signed deletion notice; offline devices leave when they reconnect. Files already exported elsewhere are not deleted.</p>
+          <form id="delete-group-form" data-group-id="${escapeHtml(group.id)}">
+            <label for="confirm-group-name">Type <strong>${escapeHtml(group.name)}</strong> to confirm</label>
+            <input id="confirm-group-name" name="groupName" autocomplete="off" autocapitalize="off" spellcheck="false" required />
+            <div class="delete-group-actions">
+              <button class="button button-secondary" type="button" data-action="close-modal">Cancel</button>
+              <button class="button button-danger" type="submit" disabled>Delete group ${icon("trash", 17)}</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    `;
+  }
+  if (modal === "search") {
+    const searchGroup = searchGroupId
+      ? state.rooms.find((room) => room.id === searchGroupId)
+      : null;
+    return `
+      <div class="modal-backdrop" data-action="dismiss-modal">
+        <section class="modal search-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <button class="icon-button modal-close" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button>
+          <div class="modal-icon">${icon("search", 20)}</div>
+          <p class="eyebrow">${searchGroupId ? "GROUP MESSAGES & FILES" : "MESSAGES & FILES"}</p>
+          <h2 id="modal-title">${searchGroupId ? `Search ${escapeHtml(searchGroup?.name ?? "group")}` : "Search C-LAN"}</h2>
+          <input id="global-search" type="search" value="${escapeHtml(searchQuery)}" placeholder="${searchGroupId ? "Search this group's messages or files..." : "Search messages or file names..."}" autocomplete="off" aria-label="${searchGroupId ? "Search messages and files in this group" : "Search messages and files"}" />
+          <div id="search-results" class="search-results">${searchResultsMarkup(searchQuery)}</div>
+        </section>
+      </div>
+    `;
+  }
   if (modal === "invite-qr") {
     return `
       <div class="modal-backdrop" data-action="dismiss-modal">
@@ -839,6 +1294,15 @@ function dialog(): string {
 }
 
 function render(): void {
+  const previousGroupScroll = appRoot.querySelector<HTMLElement>(".group-scroll");
+  const previousRoomId = previousGroupScroll?.dataset.roomId;
+  const previousScrollTop = previousGroupScroll?.scrollTop ?? 0;
+  const wasNearBottom =
+    previousGroupScroll !== null &&
+    previousGroupScroll.scrollHeight -
+      previousGroupScroll.clientHeight -
+      previousGroupScroll.scrollTop <
+      72;
   stopQrScanner();
   if (!state.profile) {
     appRoot.innerHTML = `${setupView()}${toastMessage ? `<div class="toast" role="status">${escapeHtml(toastMessage)}</div>` : ""}`;
@@ -849,11 +1313,19 @@ function render(): void {
   appRoot.innerHTML = `
     <div class="app-shell ${sidebarCollapsed ? "is-sidebar-collapsed" : ""}">
       ${sidebar()}
-      ${room ? groupContent(room) : homeContent()}
+      ${room ? groupContent(room) : personalView === "clipboard" ? clipboardContent() : homeContent()}
       ${dialog()}
       ${toastMessage ? `<div class="toast" role="status">${escapeHtml(toastMessage)}</div>` : ""}
     </div>
   `;
+  const groupScroll = appRoot.querySelector<HTMLElement>(".group-scroll");
+  if (groupScroll) {
+    if (previousRoomId !== groupScroll.dataset.roomId || wasNearBottom) {
+      groupScroll.scrollTop = groupScroll.scrollHeight;
+    } else {
+      groupScroll.scrollTop = previousScrollTop;
+    }
+  }
   if (modal === "scan-join" || modal === "scan-request") {
     void startQrScanner();
   }
@@ -878,6 +1350,85 @@ appRoot.addEventListener("click", (event) => {
   }
   if (action === "toggle-theme") {
     toggleTheme();
+    return;
+  }
+  if (action === "open-search") {
+    searchGroupId = null;
+    searchQuery = "";
+    modal = "search";
+    render();
+    appRoot.querySelector<HTMLInputElement>("#global-search")?.focus();
+    return;
+  }
+  if (action === "open-group-search" && target.dataset.groupId) {
+    searchGroupId = target.dataset.groupId;
+    searchQuery = "";
+    modal = "search";
+    render();
+    appRoot.querySelector<HTMLInputElement>("#global-search")?.focus();
+    return;
+  }
+  if (action === "open-group-settings" && target.dataset.groupId) {
+    groupSettingsGroupId = target.dataset.groupId;
+    modal = "group-settings";
+    render();
+    return;
+  }
+  if (action === "claim-legacy-group" && target.dataset.groupId) {
+    const group = state.rooms.find((room) => room.id === target.dataset.groupId);
+    if (!group) {
+      showToast("That group is no longer available.");
+      return;
+    }
+    void (async () => {
+      try {
+        await invokeBackend<Group>("claim_legacy_group", { groupId: group.id });
+        await refreshSnapshot();
+        groupSettingsGroupId = group.id;
+        modal = "group-settings";
+        render();
+        showToast("This device can now delete this legacy group.");
+      } catch (error) {
+        showToast(errorText(error));
+      }
+    })();
+    return;
+  }
+  if (action === "confirm-delete-group" && target.dataset.groupId) {
+    const group = state.rooms.find((room) => room.id === target.dataset.groupId);
+    if (!group || group.ownerDeviceId !== state.deviceId) {
+      showToast("Only the device that created this group can delete it.");
+      return;
+    }
+    deleteGroupId = group.id;
+    modal = "confirm-delete-group";
+    render();
+    appRoot.querySelector<HTMLInputElement>("#confirm-group-name")?.focus();
+    return;
+  }
+  if (action === "show-members" && target.dataset.groupId) {
+    memberDialogGroupId = target.dataset.groupId;
+    modal = "members";
+    render();
+    return;
+  }
+  if (action === "open-search-result") {
+    const groupId = target.dataset.roomId;
+    const itemId = target.dataset.itemId;
+    if (!groupId || !itemId) return;
+    state.activeRoomId = groupId === "self" ? null : groupId;
+    modal = null;
+    render();
+    const matchingItem = Array.from(
+      appRoot.querySelectorAll<HTMLElement>("[data-item-id]"),
+    ).find((item) => item.dataset.itemId === itemId);
+    if (matchingItem) {
+      matchingItem.scrollIntoView({ behavior: "smooth", block: "center" });
+      matchingItem.classList.add("is-search-highlight");
+      window.setTimeout(() => matchingItem.classList.remove("is-search-highlight"), 1800);
+    } else {
+      showToast("That search result is no longer available.");
+    }
     return;
   }
   if (action === "create") {
@@ -1012,23 +1563,100 @@ appRoot.addEventListener("click", (event) => {
   }
   if (action === "close-modal") {
     modal = null;
+    memberDialogGroupId = null;
+    groupSettingsGroupId = null;
+    deleteGroupId = null;
     scanGroupId = null;
     render();
     return;
   }
   if (action === "dismiss-modal" && event.target === target) {
     modal = null;
+    memberDialogGroupId = null;
+    groupSettingsGroupId = null;
+    deleteGroupId = null;
     scanGroupId = null;
     render();
     return;
   }
   if (action === "open-home") {
     state.activeRoomId = null;
+    personalView = "messages";
+    stopClipboardPolling();
     render();
+    return;
+  }
+  if (action === "open-my-clipboard") {
+    state.activeRoomId = null;
+    personalView = "clipboard";
+    startClipboardPolling();
+    render();
+    void refreshClipboardEntries()
+      .then(() => captureMyClipboard({ silent: true }))
+      .then(() => render())
+      .catch((error: unknown) => {
+        console.error("Could not load clipboard entries.", error);
+        showToast(errorText(error));
+      });
+    return;
+  }
+  if (action === "capture-clipboard") {
+    void captureMyClipboard()
+      .then(() => render())
+      .catch((error: unknown) => {
+        console.error("Could not capture the clipboard.", error);
+        showToast(errorText(error));
+      });
+    return;
+  }
+  if (action === "copy-clipboard-entry" && target.dataset.entryId) {
+    const entry = clipboardEntries.find((item) => item.id === target.dataset.entryId);
+    if (!entry) return;
+    void (async () => {
+      try {
+        if (entry.kind === "text" && entry.text) {
+          await writeText(entry.text);
+          showToast("Clipboard item copied.");
+          return;
+        }
+        if (entry.kind === "image" && entry.image) {
+          const { rgba, width, height } = await dataUrlToRgba(entry.image);
+          const image = await TauriImage.new(rgba, width, height);
+          await writeImage(image);
+          showToast("Clipboard image copied.");
+          return;
+        }
+        showToast("That clipboard item can't be copied.");
+      } catch (error) {
+        console.error("Could not copy the clipboard item.", error);
+        showToast("Couldn't copy the item.");
+      }
+    })();
+    return;
+  }
+  if (action === "remove-clipboard-entry" && target.dataset.entryId) {
+    void invokeBackend<void>("remove_clipboard_entry", { id: target.dataset.entryId })
+      .then(() => refreshClipboardEntries())
+      .then(() => render())
+      .catch((error: unknown) => {
+        console.error("Could not remove the clipboard item.", error);
+        showToast(errorText(error));
+      });
+    return;
+  }
+  if (action === "clear-clipboard-entries") {
+    void invokeBackend<void>("clear_clipboard_entries", {})
+      .then(() => refreshClipboardEntries())
+      .then(() => render())
+      .catch((error: unknown) => {
+        console.error("Could not clear clipboard entries.", error);
+        showToast(errorText(error));
+      });
     return;
   }
   if (action === "open-room" && target.dataset.roomId) {
     state.activeRoomId = target.dataset.roomId;
+    stopClipboardPolling();
     render();
     return;
   }
@@ -1079,17 +1707,36 @@ appRoot.addEventListener("click", (event) => {
     return;
   }
   if (action === "copy-code" && target.dataset.code) {
-    if (!navigator.clipboard?.writeText) {
-      showToast("Clipboard access is unavailable. Select and copy the code manually.");
-      return;
-    }
-    navigator.clipboard
-      .writeText(target.dataset.code)
-      .then(() => showToast("Invite code copied."))
+    const code = target.dataset.code;
+    void writeText(code)
+      .then(async () => {
+        await saveClipboardText(code);
+        showToast("Invite code copied.");
+      })
       .catch((error: unknown) => {
         console.error("Could not copy the invite code.", error);
         showToast("Couldn't copy the code. Select and copy it manually.");
       });
+  }
+});
+
+appRoot.addEventListener("input", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement)) return;
+  if (target.id === "confirm-group-name") {
+    const group = state.rooms.find((room) => room.id === deleteGroupId);
+    const button =
+      target.closest<HTMLFormElement>("form")?.querySelector<HTMLButtonElement>(
+        'button[type="submit"]',
+      );
+    if (button) button.disabled = target.value !== group?.name;
+    return;
+  }
+  if (target.id !== "global-search") return;
+  searchQuery = target.value;
+  const results = appRoot.querySelector<HTMLElement>("#search-results");
+  if (results) {
+    results.innerHTML = searchResultsMarkup(searchQuery);
   }
 });
 
@@ -1098,6 +1745,42 @@ appRoot.addEventListener("submit", async (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
   const data = new FormData(form);
+
+  if (form.id === "delete-group-form") {
+    const groupId = form.dataset.groupId;
+    const group = state.rooms.find((room) => room.id === groupId);
+    const typedName = String(data.get("groupName") ?? "");
+    if (!group || !groupId || typedName !== group.name) {
+      showToast("Type the exact group name to confirm deletion.");
+      return;
+    }
+    if (group.ownerDeviceId !== state.deviceId) {
+      showToast("Only the device that created this group can delete it.");
+      return;
+    }
+    const submitButton = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+    if (submitButton) submitButton.disabled = true;
+    try {
+      const warnings = await invokeBackend<string[]>("delete_group", {
+        groupId,
+        confirmName: typedName,
+      });
+      state.activeRoomId = null;
+      modal = null;
+      groupSettingsGroupId = null;
+      deleteGroupId = null;
+      await refreshSnapshot();
+      showToast(
+        warnings.length
+          ? warnings[0]
+          : "Group deleted. Members will exit when they receive the deletion notice.",
+      );
+    } catch (error) {
+      if (submitButton) submitButton.disabled = false;
+      showToast(errorText(error));
+    }
+    return;
+  }
 
   if (form.id === "profile-form") {
     const name = String(data.get("name") ?? "").trim();
@@ -1192,6 +1875,7 @@ async function initialize(): Promise<void> {
       showToast(event.payload);
     });
     await refreshSnapshot();
+    await refreshClipboardEntries();
   } catch (error) {
     console.error(`Could not connect to ${APP_NAME}.`, error);
     appRoot.innerHTML = `

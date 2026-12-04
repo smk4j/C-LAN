@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>C-LAN discovers nearby group members and transfers messages and files over your local network.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>C-LAN uses the camera to scan group invite and join-request QR codes.</string>
+</dict>
+</plist>

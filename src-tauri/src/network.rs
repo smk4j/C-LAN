@@ -1,0 +1,1931 @@
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload as AeadPayload},
+    ChaCha20Poly1305, Nonce,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tauri::{AppHandle, Emitter, Manager};
+use uuid::Uuid;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+const UDP_PORT: u16 = 45872;
+const TCP_PORT: u16 = 45873;
+const MAX_FRAME_SIZE: usize = 2 * 1024 * 1024;
+const FILE_CHUNK_SIZE: usize = 48 * 1024;
+const BEACON_INTERVAL: Duration = Duration::from_secs(2);
+const SYNC_INTERVAL: Duration = Duration::from_secs(12);
+const JOIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_PENDING_JOIN_REQUESTS: usize = 50;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceProfile {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub code: String,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub group_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub body: String,
+    pub sent_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransfer {
+    pub id: String,
+    pub group_id: String,
+    pub sender_id: String,
+    pub name: String,
+    pub relative_path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub downloaded: bool,
+    pub sent_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NearbyGroup {
+    pub id: String,
+    pub name: String,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingJoinRequest {
+    pub request_id: String,
+    pub group_id: String,
+    pub device_id: String,
+    pub device_name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub device_id: String,
+    pub profile: Option<DeviceProfile>,
+    pub groups: Vec<Group>,
+    pub messages: Vec<ChatMessage>,
+    pub files: Vec<FileTransfer>,
+    pub nearby_groups: Vec<NearbyGroup>,
+    pub pending_join_requests: Vec<PendingJoinRequest>,
+    pub online_peers: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredFile {
+    transfer: FileTransfer,
+    source_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedData {
+    device_id: String,
+    profile: Option<DeviceProfile>,
+    groups: Vec<Group>,
+    messages: Vec<ChatMessage>,
+    files: Vec<StoredFile>,
+}
+
+impl Default for PersistedData {
+    fn default() -> Self {
+        Self {
+            device_id: Uuid::new_v4().to_string(),
+            profile: None,
+            groups: Vec::new(),
+            messages: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdvertisedGroup {
+    id: String,
+    name: String,
+    code_fingerprint: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Beacon {
+    device_id: String,
+    device_name: String,
+    groups: Vec<AdvertisedGroup>,
+}
+
+#[derive(Clone, Debug)]
+struct Peer {
+    device_id: String,
+    device_name: String,
+    address: SocketAddr,
+    groups: Vec<AdvertisedGroup>,
+    last_seen: Instant,
+}
+
+struct PendingJoin {
+    request: JoinRequestPacket,
+    stream: TcpStream,
+    received_at: Instant,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JoinRequestPacket {
+    request_id: String,
+    group_id: String,
+    device_id: String,
+    device_name: String,
+    public_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JoinDecisionPacket {
+    request_id: String,
+    public_key: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JoinDecisionBody {
+    approved: bool,
+    group: Option<Group>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum NetworkPacket {
+    Encrypted(EncryptedFrame),
+    JoinRequest(JoinRequestPacket),
+    JoinDecision(JoinDecisionPacket),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileOffer {
+    id: String,
+    group_id: String,
+    name: String,
+    relative_path: String,
+    size: u64,
+    sha256: String,
+    sender_id: String,
+    sent_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+enum WirePayload {
+    Join,
+    Chat(ChatMessage),
+    SyncRequest,
+    SyncResponse {
+        messages: Vec<ChatMessage>,
+        files: Vec<FileOffer>,
+        done: bool,
+    },
+    FileOffer(FileOffer),
+    FetchFile {
+        file_id: String,
+    },
+    FileChunk {
+        file_id: String,
+        index: u32,
+        data: String,
+    },
+    FileEnd {
+        file_id: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedFrame {
+    group_id: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+struct Inner {
+    app: AppHandle,
+    data_dir: PathBuf,
+    data: Mutex<PersistedData>,
+    peers: RwLock<HashMap<String, Peer>>,
+    last_sync: Mutex<HashMap<(String, String), Instant>>,
+    downloading: Mutex<HashSet<String>>,
+    pending_joins: Mutex<HashMap<String, PendingJoin>>,
+}
+
+#[derive(Clone)]
+pub struct LanService {
+    inner: Arc<Inner>,
+}
+
+impl LanService {
+    pub fn new(app: AppHandle) -> Result<Self, String> {
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| format!("Could not find the app data folder: {error}"))?;
+        fs::create_dir_all(data_dir.join("shared"))
+            .map_err(|error| format!("Could not create app data folder: {error}"))?;
+        fs::create_dir_all(data_dir.join("received"))
+            .map_err(|error| format!("Could not create received files folder: {error}"))?;
+
+        let data_path = data_dir.join("c-lan.json");
+        let data = if data_path.exists() {
+            let contents = fs::read(&data_path)
+                .map_err(|error| format!("Could not read local app data: {error}"))?;
+            serde_json::from_slice(&contents)
+                .map_err(|error| format!("Local app data is invalid: {error}"))?
+        } else {
+            PersistedData::default()
+        };
+
+        let service = Self {
+            inner: Arc::new(Inner {
+                app,
+                data_dir,
+                data: Mutex::new(data),
+                peers: RwLock::new(HashMap::new()),
+                last_sync: Mutex::new(HashMap::new()),
+                downloading: Mutex::new(HashSet::new()),
+                pending_joins: Mutex::new(HashMap::new()),
+            }),
+        };
+        service.persist()?;
+        Ok(service)
+    }
+
+    pub fn start(&self) -> Result<(), String> {
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, TCP_PORT))
+            .map_err(|error| format!("Could not listen for LAN peers: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("Could not configure LAN listener: {error}"))?;
+
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, UDP_PORT))
+            .map_err(|error| format!("Could not start LAN discovery: {error}"))?;
+        socket
+            .set_broadcast(true)
+            .map_err(|error| format!("Could not enable LAN discovery: {error}"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| format!("Could not configure LAN discovery: {error}"))?;
+
+        let tcp_service = self.clone();
+        thread::Builder::new()
+            .name("clan-tcp-listener".into())
+            .spawn(move || tcp_service.accept_loop(listener))
+            .map_err(|error| format!("Could not start LAN listener: {error}"))?;
+
+        let discovery_service = self.clone();
+        thread::Builder::new()
+            .name("clan-lan-discovery".into())
+            .spawn(move || discovery_service.discovery_loop(socket))
+            .map_err(|error| format!("Could not start LAN discovery: {error}"))?;
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot, String> {
+        self.expire_pending_joins();
+        let mut data = self.lock_data()?.clone();
+        data.messages.sort_by_key(|message| message.sent_at);
+        data.files
+            .sort_by_key(|file| file.transfer.sent_at);
+        let pending_join_requests = self
+            .inner
+            .pending_joins
+            .lock()
+            .map_err(|_| "Pending join requests are unavailable.".to_string())?
+            .values()
+            .map(|pending| PendingJoinRequest {
+                request_id: pending.request.request_id.clone(),
+                group_id: pending.request.group_id.clone(),
+                device_id: pending.request.device_id.clone(),
+                device_name: pending.request.device_name.clone(),
+            })
+            .collect();
+        let peers = self
+            .inner
+            .peers
+            .read()
+            .map_err(|_| "LAN peer list is unavailable.".to_string())?;
+        let mut nearby: HashMap<String, NearbyGroup> = HashMap::new();
+        let local_ids: HashSet<&str> = data.groups.iter().map(|group| group.id.as_str()).collect();
+
+        for peer in peers.values() {
+            for group in &peer.groups {
+                if local_ids.contains(group.id.as_str()) {
+                    continue;
+                }
+                let entry = nearby.entry(group.id.clone()).or_insert_with(|| NearbyGroup {
+                    id: group.id.clone(),
+                    name: group.name.clone(),
+                    hosts: Vec::new(),
+                });
+                if !entry.hosts.contains(&peer.device_name) {
+                    entry.hosts.push(peer.device_name.clone());
+                }
+            }
+        }
+
+        let mut nearby_groups: Vec<NearbyGroup> = nearby.into_values().collect();
+        nearby_groups.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+
+        Ok(Snapshot {
+            device_id: data.device_id,
+            profile: data.profile,
+            groups: data.groups,
+            messages: data.messages,
+            files: data.files.into_iter().map(|file| file.transfer).collect(),
+            nearby_groups,
+            pending_join_requests,
+            online_peers: peers.len(),
+        })
+    }
+
+    pub fn request_group_join(&self, group_id: String) -> Result<String, String> {
+        let peer = self
+            .inner
+            .peers
+            .read()
+            .map_err(|_| "LAN peer list is unavailable.".to_string())?
+            .values()
+            .find(|peer| peer.groups.iter().any(|group| group.id == group_id))
+            .cloned()
+            .ok_or_else(|| "That group is no longer visible on this network.".to_string())?;
+        let data = self.lock_data()?;
+        let profile = data
+            .profile
+            .clone()
+            .ok_or_else(|| "Set a device name before requesting to join.".to_string())?;
+        let device_id = data.device_id.clone();
+        drop(data);
+
+        let request_id = Uuid::new_v4().to_string();
+        let secret = random_secret();
+        let public_key = PublicKey::from(&secret);
+        let request = JoinRequestPacket {
+            request_id: request_id.clone(),
+            group_id,
+            device_id,
+            device_name: profile.name,
+            public_key: encode_hex(public_key.as_bytes()),
+        };
+        let service = self.clone();
+        thread::Builder::new()
+            .name("clan-join-approval".into())
+            .spawn(move || {
+                let result = service.request_join_approval(&peer, &request, &secret);
+                let message = result
+                    .err()
+                    .unwrap_or_else(|| "The host approved your group request.".into());
+                service.emit_join_result(message);
+            })
+            .map_err(|error| format!("Could not start the join request: {error}"))?;
+        Ok(request_id)
+    }
+
+    pub fn approve_join_request(&self, request_id: String) -> Result<(), String> {
+        self.respond_to_join_request(&request_id, true)
+    }
+
+    pub fn reject_join_request(&self, request_id: String) -> Result<(), String> {
+        self.respond_to_join_request(&request_id, false)
+    }
+
+    pub fn save_profile(&self, name: String) -> Result<DeviceProfile, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 32 {
+            return Err("Enter a device name between 1 and 32 characters.".into());
+        }
+        let mut data = self.lock_data()?;
+        let id = data
+            .profile
+            .as_ref()
+            .map(|profile| profile.id.clone())
+            .unwrap_or_else(|| data.device_id.clone());
+        let profile = DeviceProfile {
+            id,
+            name: name.to_string(),
+        };
+        data.profile = Some(profile.clone());
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        Ok(profile)
+    }
+
+    pub fn create_group(&self, name: String) -> Result<Group, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 48 {
+            return Err("Enter a group name between 1 and 48 characters.".into());
+        }
+        let group = Group {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            code: Uuid::new_v4().simple().to_string().to_uppercase(),
+            created_at: now_millis(),
+        };
+        let mut data = self.lock_data()?;
+        if data.profile.is_none() {
+            return Err("Set a device name before creating a group.".into());
+        }
+        data.groups.push(group.clone());
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        self.broadcast_beacon();
+        Ok(group)
+    }
+
+    pub fn join_group(&self, code: String) -> Result<Group, String> {
+        let code = normalize_code(&code)?;
+        let fingerprint = code_fingerprint(&code);
+        let peers = self
+            .inner
+            .peers
+            .read()
+            .map_err(|_| "LAN peer list is unavailable.".to_string())?;
+        let discovered = peers
+            .values()
+            .find_map(|peer| {
+                peer.groups
+                    .iter()
+                    .find(|group| group.code_fingerprint == fingerprint)
+                    .map(|group| (peer.clone(), group.clone()))
+            })
+            .ok_or_else(|| "No online group matches that code. Check the code and local network.".to_string())?;
+        drop(peers);
+
+        let group = Group {
+            id: discovered.1.id,
+            name: discovered.1.name,
+            code,
+            created_at: now_millis(),
+        };
+        let mut data = self.lock_data()?;
+        if let Some(existing) = data.groups.iter().find(|item| item.id == group.id) {
+            return Ok(existing.clone());
+        }
+        data.groups.push(group.clone());
+        self.persist_locked(&data)?;
+        drop(data);
+
+        if let Err(error) = self.request_sync(&discovered.0, &group, WirePayload::Join) {
+            eprintln!("C-LAN joined the group but initial sync failed: {error}");
+        }
+        self.emit_update();
+        self.broadcast_beacon();
+        Ok(group)
+    }
+
+    pub fn send_message(&self, group_id: String, body: String) -> Result<ChatMessage, String> {
+        let body = body.trim();
+        if body.is_empty() || body.chars().count() > 4000 {
+            return Err("Messages must be between 1 and 4,000 characters.".into());
+        }
+        let mut data = self.lock_data()?;
+        let group = data
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .cloned()
+            .ok_or_else(|| "That group is no longer available.".to_string())?;
+        let profile = data
+            .profile
+            .clone()
+            .ok_or_else(|| "Set a device name before sending messages.".to_string())?;
+        let message = ChatMessage {
+            id: Uuid::new_v4().to_string(),
+            group_id,
+            sender_id: profile.id,
+            sender_name: profile.name,
+            body: body.to_string(),
+            sent_at: now_millis(),
+        };
+        data.messages.push(message.clone());
+        self.persist_locked(&data)?;
+        drop(data);
+
+        self.broadcast_payload(&group, WirePayload::Chat(message.clone()));
+        self.emit_update();
+        Ok(message)
+    }
+
+    pub fn save_note(&self, body: String) -> Result<ChatMessage, String> {
+        let body = body.trim();
+        if body.is_empty() || body.chars().count() > 4000 {
+            return Err("Notes must be between 1 and 4,000 characters.".into());
+        }
+        let mut data = self.lock_data()?;
+        let profile = data
+            .profile
+            .clone()
+            .ok_or_else(|| "Set a device name before saving notes.".to_string())?;
+        let message = ChatMessage {
+            id: Uuid::new_v4().to_string(),
+            group_id: "self".into(),
+            sender_id: profile.id,
+            sender_name: profile.name,
+            body: body.to_string(),
+            sent_at: now_millis(),
+        };
+        data.messages.push(message.clone());
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        Ok(message)
+    }
+
+    pub fn send_paths(&self, group_id: String, paths: Vec<String>) -> Result<Vec<FileTransfer>, String> {
+        if paths.is_empty() || paths.len() > 100 {
+            return Err("Choose between 1 and 100 files or folders.".into());
+        }
+        let group = self.group(&group_id)?;
+        let profile = self
+            .lock_data()?
+            .profile
+            .clone()
+            .ok_or_else(|| "Set a device name before sharing files.".to_string())?;
+        let mut selected = Vec::new();
+        for path in paths {
+            collect_files(Path::new(&path), None, &mut selected)?;
+        }
+        if selected.is_empty() {
+            return Err("The selected folders did not contain any files.".into());
+        }
+
+        let mut transfers = Vec::new();
+        for (source, relative) in selected {
+            let relative_path = safe_relative_path(&relative)
+                .ok_or_else(|| "A selected file has an invalid folder path.".to_string())?;
+            let id = Uuid::new_v4().to_string();
+            let destination = self.inner.data_dir.join("shared").join(&id);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("Could not prepare the file transfer: {error}"))?;
+            }
+            fs::copy(&source, &destination)
+                .map_err(|error| format!("Could not stage {}: {error}", source.display()))?;
+            let metadata = fs::metadata(&destination)
+                .map_err(|error| format!("Could not read staged file: {error}"))?;
+            let sha256 = hash_file(&destination)?;
+            let transfer = FileTransfer {
+                id,
+                group_id: group.id.clone(),
+                sender_id: profile.id.clone(),
+                name: source
+                    .file_name()
+                    .and_then(|part| part.to_str())
+                    .unwrap_or("file")
+                    .to_string(),
+                relative_path,
+                size: metadata.len(),
+                sha256,
+                downloaded: true,
+                sent_at: now_millis(),
+            };
+            let record = StoredFile {
+                transfer: transfer.clone(),
+                source_path: Some(destination),
+            };
+            let mut data = self.lock_data()?;
+            data.files.push(record);
+            self.persist_locked(&data)?;
+            drop(data);
+            let offer = FileOffer {
+                id: transfer.id.clone(),
+                group_id: group.id.clone(),
+                name: transfer.name.clone(),
+                relative_path: transfer.relative_path.clone(),
+                size: transfer.size,
+                sha256: transfer.sha256.clone(),
+                sender_id: profile.id.clone(),
+                sent_at: transfer.sent_at,
+            };
+            self.broadcast_payload(&group, WirePayload::FileOffer(offer));
+            transfers.push(transfer);
+        }
+        self.emit_update();
+        Ok(transfers)
+    }
+
+    pub fn export_file(&self, file_id: String, destination: String) -> Result<(), String> {
+        let source = {
+            let data = self.lock_data()?;
+            data.files
+                .iter()
+                .find(|file| file.transfer.id == file_id)
+                .and_then(|file| file.source_path.clone())
+                .ok_or_else(|| "That file has not finished downloading.".to_string())?
+        };
+        let destination = PathBuf::from(destination);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Could not prepare the destination folder: {error}"))?;
+        }
+        fs::copy(source, &destination)
+            .map_err(|error| format!("Could not save the file to the selected location: {error}"))?;
+        Ok(())
+    }
+
+    fn accept_loop(&self, listener: TcpListener) {
+        loop {
+            match listener.accept() {
+                Ok((stream, address)) => {
+                    let service = self.clone();
+                    let _ = thread::Builder::new()
+                        .name("clan-peer-connection".into())
+                        .spawn(move || service.handle_connection(stream, address));
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => {
+                    eprintln!("C-LAN listener error: {error}");
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    }
+
+    fn discovery_loop(&self, socket: UdpSocket) {
+        let mut last_beacon = Instant::now() - BEACON_INTERVAL;
+        let mut buffer = [0u8; 65535];
+        loop {
+            if last_beacon.elapsed() >= BEACON_INTERVAL {
+                self.send_beacon(&socket);
+                last_beacon = Instant::now();
+            }
+
+            match socket.recv_from(&mut buffer) {
+                Ok((length, address)) => {
+                    if let Ok(beacon) = serde_json::from_slice::<Beacon>(&buffer[..length]) {
+                        self.receive_beacon(beacon, address);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(120));
+                }
+                Err(error) => {
+                    eprintln!("C-LAN discovery error: {error}");
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+            self.remove_expired_peers();
+        }
+    }
+
+    fn send_beacon(&self, socket: &UdpSocket) {
+        let data = match self.lock_data() {
+            Ok(data) => data.clone(),
+            Err(error) => {
+                eprintln!("{error}");
+                return;
+            }
+        };
+        let beacon = Beacon {
+            device_id: data.device_id,
+            device_name: data
+                .profile
+                .as_ref()
+                .map(|profile| profile.name.clone())
+                .unwrap_or_else(|| "C-LAN device".into()),
+            groups: data
+                .groups
+                .iter()
+                .map(|group| AdvertisedGroup {
+                    id: group.id.clone(),
+                    name: group.name.clone(),
+                    code_fingerprint: code_fingerprint(&group.code),
+                })
+                .collect(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&beacon) {
+            let _ = socket.send_to(&bytes, (Ipv4Addr::BROADCAST, UDP_PORT));
+        }
+    }
+
+    fn broadcast_beacon(&self) {
+        if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            let _ = socket.set_broadcast(true);
+            self.send_beacon(&socket);
+        }
+    }
+
+    fn receive_beacon(&self, beacon: Beacon, source: SocketAddr) {
+        let local_id = match self.lock_data() {
+            Ok(data) => data.device_id.clone(),
+            Err(_) => return,
+        };
+        if beacon.device_id == local_id {
+            return;
+        }
+        let address = SocketAddr::new(source.ip(), TCP_PORT);
+        let mut changed = false;
+        if let Ok(mut peers) = self.inner.peers.write() {
+            changed = peers
+                .get(&beacon.device_id)
+                .map(|peer| {
+                    peer.device_name != beacon.device_name
+                        || peer.address != address
+                        || peer.groups != beacon.groups
+                })
+                .unwrap_or(true);
+            peers.insert(
+                beacon.device_id.clone(),
+                Peer {
+                    device_id: beacon.device_id.clone(),
+                    device_name: beacon.device_name,
+                    address,
+                    groups: beacon.groups,
+                    last_seen: Instant::now(),
+                },
+            );
+        }
+        self.sync_matching_groups(&beacon.device_id);
+        if changed {
+            self.emit_update();
+        }
+    }
+
+    fn sync_matching_groups(&self, peer_id: &str) {
+        let peer = match self.inner.peers.read() {
+            Ok(peers) => peers.get(peer_id).cloned(),
+            Err(_) => None,
+        };
+        let Some(peer) = peer else { return };
+        let groups = match self.lock_data() {
+            Ok(data) => data.groups.clone(),
+            Err(_) => return,
+        };
+        for group in groups {
+            if !peer.groups.iter().any(|item| item.id == group.id) {
+                continue;
+            }
+            let key = (peer.device_id.clone(), group.id.clone());
+            let should_sync = self
+                .inner
+                .last_sync
+                .lock()
+                .map(|mut last_sync| {
+                    let ready = last_sync
+                        .get(&key)
+                        .map(|instant| instant.elapsed() >= SYNC_INTERVAL)
+                        .unwrap_or(true);
+                    if ready {
+                        last_sync.insert(key, Instant::now());
+                    }
+                    ready
+                })
+                .unwrap_or(false);
+            if should_sync {
+                let service = self.clone();
+                let peer = peer.clone();
+                let _ = thread::Builder::new()
+                    .name("clan-group-sync".into())
+                    .spawn(move || {
+                        if let Err(error) = service.request_sync(&peer, &group, WirePayload::SyncRequest) {
+                            eprintln!("C-LAN group sync failed: {error}");
+                        }
+                    });
+            }
+        }
+    }
+
+    fn remove_expired_peers(&self) {
+        if let Ok(mut peers) = self.inner.peers.write() {
+            let previous_len = peers.len();
+            peers.retain(|_, peer| peer.last_seen.elapsed() < Duration::from_secs(10));
+            if peers.len() != previous_len {
+                drop(peers);
+                self.emit_update();
+            }
+        }
+    }
+
+    fn expire_pending_joins(&self) {
+        if let Ok(mut pending) = self.inner.pending_joins.lock() {
+            let previous_len = pending.len();
+            pending.retain(|_, request| {
+                request.received_at.elapsed() < JOIN_REQUEST_TIMEOUT
+            });
+            if pending.len() != previous_len {
+                drop(pending);
+                self.emit_update();
+            }
+        }
+    }
+
+    fn register_join_request(
+        &self,
+        stream: TcpStream,
+        request: JoinRequestPacket,
+    ) -> Result<(), String> {
+        if Uuid::parse_str(&request.request_id).is_err()
+            || Uuid::parse_str(&request.group_id).is_err()
+            || Uuid::parse_str(&request.device_id).is_err()
+            || request.device_name.trim().is_empty()
+            || request.device_name.chars().count() > 32
+            || decode_public_key(&request.public_key).is_err()
+        {
+            return Err("The join request was invalid.".into());
+        }
+        let public_key = decode_public_key(&request.public_key)?;
+        let probe_secret = random_secret();
+        let shared = probe_secret.diffie_hellman(&public_key);
+        if shared.as_bytes().iter().all(|byte| *byte == 0) {
+            return Err("The join request used an invalid encryption key.".into());
+        }
+        self.group(&request.group_id)?;
+        stream
+            .set_read_timeout(Some(JOIN_REQUEST_TIMEOUT))
+            .map_err(|error| format!("Could not keep the join request open: {error}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .map_err(|error| format!("Could not configure the join response: {error}"))?;
+        let mut pending = self
+            .inner
+            .pending_joins
+            .lock()
+            .map_err(|_| "Pending join requests are unavailable.".to_string())?;
+        if pending.len() >= MAX_PENDING_JOIN_REQUESTS {
+            return Err("There are too many pending join requests.".into());
+        }
+        if pending.contains_key(&request.request_id) {
+            return Err("That join request has already been received.".into());
+        }
+        pending.insert(
+            request.request_id.clone(),
+            PendingJoin {
+                request,
+                stream,
+                received_at: Instant::now(),
+            },
+        );
+        drop(pending);
+        self.emit_update();
+        Ok(())
+    }
+
+    fn respond_to_join_request(&self, request_id: &str, approved: bool) -> Result<(), String> {
+        self.expire_pending_joins();
+        let pending = self
+            .inner
+            .pending_joins
+            .lock()
+            .map_err(|_| "Pending join requests are unavailable.".to_string())?
+            .remove(request_id)
+            .ok_or_else(|| "That join request has expired or was already handled.".to_string())?;
+        if pending.received_at.elapsed() >= JOIN_REQUEST_TIMEOUT {
+            self.emit_update();
+            return Err("That join request has expired.".into());
+        }
+        let response_result = (|| {
+            let group = if approved {
+                Some(self.group(&pending.request.group_id)?)
+            } else {
+                None
+            };
+            let response = encrypt_join_decision(&pending.request, approved, group.as_ref())?;
+            let mut stream = pending.stream;
+            write_packet(&mut stream, NetworkPacket::JoinDecision(response))
+        })();
+        self.emit_update();
+        response_result
+    }
+
+    fn request_join_approval(
+        &self,
+        peer: &Peer,
+        request: &JoinRequestPacket,
+        secret: &StaticSecret,
+    ) -> Result<(), String> {
+        let mut stream = TcpStream::connect_timeout(&peer.address, Duration::from_secs(3))
+            .map_err(|error| format!("Could not reach the group host: {error}"))?;
+        stream
+            .set_read_timeout(Some(JOIN_REQUEST_TIMEOUT))
+            .map_err(|error| format!("Could not wait for host approval: {error}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .map_err(|error| format!("Could not send the join request: {error}"))?;
+        write_packet(&mut stream, NetworkPacket::JoinRequest(request.clone()))?;
+        let packet = read_packet(&mut stream)?;
+        let NetworkPacket::JoinDecision(decision) = packet else {
+            return Err("The host returned an invalid join response.".into());
+        };
+        let response = decrypt_join_decision(&decision, request.request_id.as_str(), secret)?;
+        if !response.approved {
+            return Err("The host declined your request to join.".into());
+        }
+        let group = response
+            .group
+            .ok_or_else(|| "The host response did not include group access.".to_string())?;
+        if group.id != request.group_id {
+            return Err("The host approved a different group.".into());
+        }
+        self.store_approved_group(peer, group)
+    }
+
+    fn store_approved_group(&self, peer: &Peer, group: Group) -> Result<(), String> {
+        let code = normalize_code(&group.code)?;
+        let advertised = peer
+            .groups
+            .iter()
+            .find(|advertised| advertised.id == group.id)
+            .ok_or_else(|| "The approved group is no longer visible.".to_string())?;
+        if advertised.code_fingerprint != code_fingerprint(&code) {
+            return Err("The approved group details did not match the discovery beacon.".into());
+        }
+        let group = Group { code, ..group };
+        let mut data = self.lock_data()?;
+        if let Some(existing) = data.groups.iter().find(|existing| existing.id == group.id) {
+            if existing.code != group.code {
+                return Err("The approved group conflicts with a group already on this device.".into());
+            }
+        } else {
+            data.groups.push(group.clone());
+            self.persist_locked(&data)?;
+        }
+        drop(data);
+        if let Err(error) = self.request_sync(peer, &group, WirePayload::Join) {
+            eprintln!("C-LAN joined the approved group but initial sync failed: {error}");
+        }
+        self.emit_update();
+        self.broadcast_beacon();
+        Ok(())
+    }
+
+    fn handle_connection(&self, mut stream: TcpStream, source: SocketAddr) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let packet = match read_packet(&mut stream) {
+            Ok(packet) => packet,
+            Err(_) => return,
+        };
+        let frame = match packet {
+            NetworkPacket::Encrypted(frame) => frame,
+            NetworkPacket::JoinRequest(request) => {
+                if let Err(error) = self.register_join_request(stream, request) {
+                    eprintln!("C-LAN rejected a join request from {source}: {error}");
+                }
+                return;
+            }
+            NetworkPacket::JoinDecision(_) => return,
+        };
+        let group = match self.group(&frame.group_id) {
+            Ok(group) => group,
+            Err(_) => return,
+        };
+        let payload = match decrypt_payload(&frame, &group.code) {
+            Ok(payload) => payload,
+            Err(_) => return,
+        };
+
+        match payload {
+            WirePayload::Join | WirePayload::SyncRequest => {
+                let responses = match self.sync_responses(&group.id) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return;
+                    }
+                };
+                for response in responses {
+                    if let Err(error) = write_payload(&mut stream, &group, response) {
+                        eprintln!("{error}");
+                        return;
+                    }
+                }
+            }
+            WirePayload::Chat(message) => {
+                if valid_remote_message(&message, &group.id) {
+                    if let Err(error) = self.store_message(message) {
+                        eprintln!("{error}");
+                    }
+                }
+            }
+            WirePayload::FileOffer(offer) => {
+                if valid_file_offer(&offer, &group.id) {
+                    if let Err(error) = self.store_offer(offer.clone()) {
+                        eprintln!("{error}");
+                    } else {
+                        self.queue_download(source, &group, offer);
+                    }
+                }
+            }
+            WirePayload::FetchFile { file_id } => {
+                if let Err(error) = self.serve_file(&mut stream, &group, &file_id) {
+                    eprintln!("{error}");
+                }
+            }
+            WirePayload::SyncResponse {
+                messages,
+                files,
+                done,
+            } => {
+                if let Err(error) = self.apply_sync_response(&group, messages, files, source, done) {
+                    eprintln!("C-LAN could not save synchronized data: {error}");
+                }
+            }
+            WirePayload::FileChunk { .. } | WirePayload::FileEnd { .. } => {}
+        }
+    }
+
+    fn request_sync(&self, peer: &Peer, group: &Group, payload: WirePayload) -> Result<(), String> {
+        let mut stream = TcpStream::connect_timeout(&peer.address, Duration::from_secs(2))
+            .map_err(|error| format!("Could not connect to {}: {error}", peer.device_name))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .map_err(|error| format!("Could not configure peer connection: {error}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .map_err(|error| format!("Could not configure peer connection: {error}"))?;
+        write_payload(&mut stream, group, payload)?;
+        loop {
+            let packet = read_packet(&mut stream)?;
+            let NetworkPacket::Encrypted(frame) = packet else {
+                return Err("The peer returned an unexpected response.".into());
+            };
+            let response = decrypt_payload(&frame, &group.code)?;
+            if let WirePayload::SyncResponse {
+                messages,
+                files,
+                done,
+            } = response
+            {
+                self.apply_sync_response(group, messages, files, peer.address, done)?;
+                if done {
+                    return Ok(());
+                }
+            } else {
+                return Err("The peer returned an unexpected response.".into());
+            }
+        }
+    }
+
+    fn sync_responses(&self, group_id: &str) -> Result<Vec<WirePayload>, String> {
+        let data = self.lock_data()?;
+        let mut messages = data
+            .messages
+            .iter()
+            .filter(|message| message.group_id == group_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        messages.sort_by_key(|message| message.sent_at);
+        let mut files: Vec<FileOffer> = data
+            .files
+            .iter()
+            .filter(|file| {
+                file.transfer.group_id == group_id
+                    && file
+                        .source_path
+                        .as_ref()
+                        .is_some_and(|path| path.is_file())
+            })
+            .map(|file| {
+                FileOffer {
+                    id: file.transfer.id.clone(),
+                    group_id: file.transfer.group_id.clone(),
+                    name: file.transfer.name.clone(),
+                    relative_path: file.transfer.relative_path.clone(),
+                    size: file.transfer.size,
+                    sha256: file.transfer.sha256.clone(),
+                    sender_id: file.transfer.sender_id.clone(),
+                    sent_at: file.transfer.sent_at,
+                }
+            })
+            .collect();
+        files.sort_by_key(|file: &FileOffer| file.sent_at);
+
+        const BATCH_SIZE: usize = 40;
+        let batch_count = messages
+            .len()
+            .div_ceil(BATCH_SIZE)
+            .max(files.len().div_ceil(BATCH_SIZE))
+            .max(1);
+        Ok((0..batch_count)
+            .map(|batch| {
+                let start = batch * BATCH_SIZE;
+                let message_start = start.min(messages.len());
+                let file_start = start.min(files.len());
+                WirePayload::SyncResponse {
+                    messages: messages[message_start..(message_start + BATCH_SIZE).min(messages.len())]
+                        .to_vec(),
+                    files: files[file_start..(file_start + BATCH_SIZE).min(files.len())].to_vec(),
+                    done: batch + 1 == batch_count,
+                }
+            })
+            .collect())
+    }
+
+    fn apply_sync_response(
+        &self,
+        group: &Group,
+        messages: Vec<ChatMessage>,
+        files: Vec<FileOffer>,
+        source: SocketAddr,
+        done: bool,
+    ) -> Result<(), String> {
+        let mut added_files = Vec::new();
+        {
+            let mut data = self.lock_data()?;
+            let mut known_messages: HashSet<String> =
+                data.messages.iter().map(|message| message.id.clone()).collect();
+            data.messages.extend(messages.into_iter().filter(|message| {
+                valid_remote_message(message, &group.id)
+                    && known_messages.insert(message.id.clone())
+            }));
+            for offer in files {
+                if !valid_file_offer(&offer, &group.id) {
+                    continue;
+                }
+                if let Some(existing) = data.files.iter().find(|file| file.transfer.id == offer.id) {
+                    if !existing.transfer.downloaded {
+                        added_files.push(offer);
+                    }
+                    continue;
+                }
+                let transfer = transfer_from_offer(&offer);
+                data.files.push(StoredFile {
+                    transfer,
+                    source_path: None,
+                });
+                added_files.push(offer);
+            }
+            self.persist_locked(&data)?;
+        }
+        if done {
+            self.emit_update();
+        }
+        for offer in added_files {
+            self.queue_download(source, group, offer);
+        }
+        Ok(())
+    }
+
+    fn store_message(&self, message: ChatMessage) -> Result<(), String> {
+        let mut data = self.lock_data()?;
+        if data.messages.iter().any(|item| item.id == message.id) {
+            return Ok(());
+        }
+        data.messages.push(message);
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        Ok(())
+    }
+
+    fn store_offer(&self, offer: FileOffer) -> Result<(), String> {
+        let mut data = self.lock_data()?;
+        if data.files.iter().any(|file| file.transfer.id == offer.id) {
+            return Ok(());
+        }
+        data.files.push(StoredFile {
+            transfer: transfer_from_offer(&offer),
+            source_path: None,
+        });
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        Ok(())
+    }
+
+    fn queue_download(&self, source: SocketAddr, group: &Group, offer: FileOffer) {
+        match self.lock_data() {
+            Ok(data) => {
+                if data
+                    .files
+                    .iter()
+                    .any(|file| file.transfer.id == offer.id && file.transfer.downloaded)
+                {
+                    return;
+                }
+            }
+            Err(error) => {
+                eprintln!("C-LAN could not check the file transfer state: {error}");
+                return;
+            }
+        }
+        let inserted = match self.inner.downloading.lock() {
+            Ok(mut downloading) => downloading.insert(offer.id.clone()),
+            Err(_) => {
+                eprintln!("C-LAN could not track the file transfer.");
+                return;
+            }
+        };
+        if !inserted {
+            return;
+        }
+        let service = self.clone();
+        let group = group.clone();
+        let download_id = offer.id.clone();
+        let cleanup_id = offer.id.clone();
+        let spawn_result = thread::Builder::new()
+            .name("clan-file-download".into())
+            .spawn(move || {
+                if let Err(error) = service.download_file(source, &group, &offer) {
+                    eprintln!("C-LAN file transfer failed: {error}");
+                }
+                match service.inner.downloading.lock() {
+                    Ok(mut downloading) => {
+                        downloading.remove(&download_id);
+                    }
+                    Err(_) => eprintln!("C-LAN could not clear the completed file transfer."),
+                }
+            });
+        if let Err(error) = spawn_result {
+            if let Ok(mut downloading) = self.inner.downloading.lock() {
+                downloading.remove(&cleanup_id);
+            }
+            eprintln!("Could not start file transfer: {error}");
+        }
+    }
+
+    fn download_file(&self, peer: SocketAddr, group: &Group, offer: &FileOffer) -> Result<(), String> {
+        let destination_root = self
+            .inner
+            .data_dir
+            .join("received")
+            .join(&group.id)
+            .join(&offer.id);
+        let relative = safe_relative_path(&offer.relative_path)
+            .ok_or_else(|| "The received file path is invalid.".to_string())?;
+        let destination = destination_root.join(relative);
+        let parent = destination
+            .parent()
+            .ok_or_else(|| "The received file path is invalid.".to_string())?;
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not prepare the received file: {error}"))?;
+        let temporary = destination.with_extension("clan-part");
+
+        let mut stream = TcpStream::connect_timeout(&peer, Duration::from_secs(3))
+            .map_err(|error| format!("Could not connect to the sending device: {error}"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .map_err(|error| format!("Could not configure the file transfer: {error}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(15)))
+            .map_err(|error| format!("Could not configure the file transfer: {error}"))?;
+        write_payload(
+            &mut stream,
+            group,
+            WirePayload::FetchFile {
+                file_id: offer.id.clone(),
+            },
+        )?;
+
+        let receive_result = (|| {
+            let mut output = File::create(&temporary)
+                .map_err(|error| format!("Could not create the received file: {error}"))?;
+            let mut expected_index = 0u32;
+            let mut received_size = 0u64;
+            loop {
+                let packet = read_packet(&mut stream)?;
+                let NetworkPacket::Encrypted(frame) = packet else {
+                    return Err("The sender returned an invalid file chunk.".into());
+                };
+                let payload = decrypt_payload(&frame, &group.code)?;
+                match payload {
+                    WirePayload::FileChunk {
+                        file_id,
+                        index,
+                        data,
+                    } if file_id == offer.id && index == expected_index => {
+                        let bytes = decode_hex(&data)?;
+                        received_size = received_size.saturating_add(bytes.len() as u64);
+                        if received_size > offer.size {
+                            return Err("The received file exceeded its advertised size.".into());
+                        }
+                        output
+                            .write_all(&bytes)
+                            .map_err(|error| format!("Could not write the received file: {error}"))?;
+                        expected_index = expected_index.saturating_add(1);
+                    }
+                    WirePayload::FileEnd { file_id } if file_id == offer.id => {
+                        if received_size != offer.size {
+                            return Err("The received file was incomplete.".into());
+                        }
+                        break;
+                    }
+                    _ => return Err("The sender returned an invalid file chunk.".into()),
+                }
+            }
+            output
+                .flush()
+                .map_err(|error| format!("Could not finish the received file: {error}"))?;
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = receive_result {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+
+        let actual_hash = match hash_file(&temporary) {
+            Ok(hash) => hash,
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        };
+        if actual_hash != offer.sha256 {
+            let _ = fs::remove_file(&temporary);
+            return Err("The received file failed its integrity check.".into());
+        }
+        if destination.exists() {
+            if hash_file(&destination)? == offer.sha256 {
+                fs::remove_file(&temporary)
+                    .map_err(|error| format!("Could not finish saving the received file: {error}"))?;
+            } else {
+                fs::remove_file(&destination)
+                    .map_err(|error| format!("Could not replace the incomplete received file: {error}"))?;
+                fs::rename(&temporary, &destination)
+                    .map_err(|error| format!("Could not save the received file: {error}"))?;
+            }
+        } else {
+            fs::rename(&temporary, &destination)
+                .map_err(|error| format!("Could not save the received file: {error}"))?;
+        }
+
+        let mut data = self.lock_data()?;
+        if let Some(stored) = data.files.iter_mut().find(|file| file.transfer.id == offer.id) {
+            stored.transfer.downloaded = true;
+            stored.source_path = Some(destination);
+        } else {
+            let mut transfer = transfer_from_offer(offer);
+            transfer.downloaded = true;
+            data.files.push(StoredFile {
+                transfer,
+                source_path: Some(destination),
+            });
+        }
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        Ok(())
+    }
+
+    fn serve_file(&self, stream: &mut TcpStream, group: &Group, file_id: &str) -> Result<(), String> {
+        let source = {
+            let data = self.lock_data()?;
+            data.files
+                .iter()
+                .find(|file| file.transfer.id == file_id && file.transfer.group_id == group.id)
+                .and_then(|file| file.source_path.clone())
+                .ok_or_else(|| "That file is no longer available from this device.".to_string())?
+        };
+        let mut file =
+            File::open(&source).map_err(|error| format!("Could not open the shared file: {error}"))?;
+        let mut index = 0u32;
+        let mut buffer = vec![0u8; FILE_CHUNK_SIZE];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| format!("Could not read the shared file: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            write_payload(
+                stream,
+                group,
+                WirePayload::FileChunk {
+                    file_id: file_id.to_string(),
+                    index,
+                    data: encode_hex(&buffer[..read]),
+                },
+            )?;
+            index = index.saturating_add(1);
+        }
+        write_payload(
+            stream,
+            group,
+            WirePayload::FileEnd {
+                file_id: file_id.to_string(),
+            },
+        )
+    }
+
+    fn broadcast_payload(&self, group: &Group, payload: WirePayload) {
+        let peers = match self.inner.peers.read() {
+            Ok(peers) => peers
+                .values()
+                .filter(|peer| peer.groups.iter().any(|item| item.id == group.id))
+                .cloned()
+                .collect::<Vec<_>>(),
+            Err(_) => return,
+        };
+        for peer in peers {
+            let service = self.clone();
+            let group = group.clone();
+            let payload = payload.clone();
+            let _ = thread::Builder::new()
+                .name("clan-message-send".into())
+                .spawn(move || {
+                    if let Err(error) = service.send_payload(&peer, &group, payload) {
+                        eprintln!("C-LAN could not send to {}: {error}", peer.device_name);
+                    }
+                });
+        }
+    }
+
+    fn send_payload(&self, peer: &Peer, group: &Group, payload: WirePayload) -> Result<(), String> {
+        let mut stream = TcpStream::connect_timeout(&peer.address, Duration::from_secs(2))
+            .map_err(|error| format!("Could not connect to {}: {error}", peer.device_name))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .map_err(|error| format!("Could not configure peer connection: {error}"))?;
+        write_payload(&mut stream, group, payload)
+    }
+
+    fn group(&self, id: &str) -> Result<Group, String> {
+        self.lock_data()?
+            .groups
+            .iter()
+            .find(|group| group.id == id)
+            .cloned()
+            .ok_or_else(|| "That group is no longer available.".into())
+    }
+
+    fn lock_data(&self) -> Result<std::sync::MutexGuard<'_, PersistedData>, String> {
+        self.inner
+            .data
+            .lock()
+            .map_err(|_| "Local app data is temporarily unavailable.".into())
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        let data = self.lock_data()?;
+        self.persist_locked(&data)
+    }
+
+    fn persist_locked(&self, data: &PersistedData) -> Result<(), String> {
+        let path = self.inner.data_dir.join("c-lan.json");
+        let temporary = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec(data)
+            .map_err(|error| format!("Could not serialize local app data: {error}"))?;
+        fs::write(&temporary, bytes)
+            .map_err(|error| format!("Could not save local app data: {error}"))?;
+        #[cfg(windows)]
+        if path.exists() {
+            let backup = path.with_extension("json.bak");
+            if backup.exists() {
+                fs::remove_file(&backup)
+                    .map_err(|error| format!("Could not prepare local data backup: {error}"))?;
+            }
+            fs::rename(&path, &backup)
+                .map_err(|error| format!("Could not preserve existing local app data: {error}"))?;
+            if let Err(error) = fs::rename(&temporary, &path) {
+                let _ = fs::rename(&backup, &path);
+                return Err(format!("Could not finish saving local app data: {error}"));
+            }
+            fs::remove_file(backup)
+                .map_err(|error| format!("Could not remove local data backup: {error}"))?;
+            return Ok(());
+        }
+        fs::rename(&temporary, &path)
+            .map_err(|error| format!("Could not finish saving local app data: {error}"))
+    }
+
+    fn emit_update(&self) {
+        let _ = self.inner.app.emit("clan_updated", ());
+    }
+
+    fn emit_join_result(&self, message: String) {
+        let _ = self.inner.app.emit("clan_join_result", message);
+    }
+}
+
+fn transfer_from_offer(offer: &FileOffer) -> FileTransfer {
+    FileTransfer {
+        id: offer.id.clone(),
+        group_id: offer.group_id.clone(),
+        sender_id: offer.sender_id.clone(),
+        name: offer.name.clone(),
+        relative_path: offer.relative_path.clone(),
+        size: offer.size,
+        sha256: offer.sha256.clone(),
+        downloaded: false,
+        sent_at: offer.sent_at,
+    }
+}
+
+fn valid_remote_message(message: &ChatMessage, group_id: &str) -> bool {
+    message.group_id == group_id
+        && Uuid::parse_str(&message.id).is_ok()
+        && Uuid::parse_str(&message.sender_id).is_ok()
+        && !message.sender_name.trim().is_empty()
+        && message.sender_name.chars().count() <= 32
+        && !message.body.trim().is_empty()
+        && message.body.chars().count() <= 4000
+}
+
+fn valid_file_offer(offer: &FileOffer, group_id: &str) -> bool {
+    offer.group_id == group_id
+        && Uuid::parse_str(&offer.id).is_ok()
+        && Uuid::parse_str(&offer.sender_id).is_ok()
+        && !offer.name.trim().is_empty()
+        && offer.name.chars().count() <= 255
+        && offer.relative_path.len() <= 4096
+        && safe_relative_path(&offer.relative_path).is_some()
+        && offer.sha256.len() == 64
+        && offer.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn normalize_code(code: &str) -> Result<String, String> {
+    let normalized = code
+        .chars()
+        .filter(|character| !character.is_whitespace() && *character != '-')
+        .collect::<String>()
+        .to_uppercase();
+    if normalized.len() != 32 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invite codes contain 32 hexadecimal characters. Check the code and try again.".into());
+    }
+    Ok(normalized)
+}
+
+fn code_fingerprint(code: &str) -> String {
+    let digest = Sha256::digest(code.as_bytes());
+    encode_hex(&digest)
+}
+
+fn key_for_code(code: &str) -> [u8; 32] {
+    Sha256::digest(code.as_bytes()).into()
+}
+
+fn encrypt_payload(group: &Group, payload: WirePayload) -> Result<EncryptedFrame, String> {
+    let cipher = ChaCha20Poly1305::new_from_slice(&key_for_code(&group.code))
+        .map_err(|_| "Could not initialize message encryption.".to_string())?;
+    let nonce_bytes = Uuid::new_v4().as_bytes()[..12].to_vec();
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let plaintext = serde_json::to_vec(&payload)
+        .map_err(|error| format!("Could not encode the network message: {error}"))?;
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            AeadPayload {
+                msg: &plaintext,
+                aad: group.id.as_bytes(),
+            },
+        )
+        .map_err(|_| "Could not encrypt the network message.".to_string())?;
+    Ok(EncryptedFrame {
+        group_id: group.id.clone(),
+        nonce: encode_hex(&nonce_bytes),
+        ciphertext: encode_hex(&ciphertext),
+    })
+}
+
+fn decrypt_payload(frame: &EncryptedFrame, code: &str) -> Result<WirePayload, String> {
+    let cipher = ChaCha20Poly1305::new_from_slice(&key_for_code(code))
+        .map_err(|_| "Could not initialize message encryption.".to_string())?;
+    let nonce_bytes = decode_hex(&frame.nonce)?;
+    if nonce_bytes.len() != 12 {
+        return Err("The network message had an invalid nonce.".into());
+    }
+    let ciphertext = decode_hex(&frame.ciphertext)?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            AeadPayload {
+                msg: &ciphertext,
+                aad: frame.group_id.as_bytes(),
+            },
+        )
+        .map_err(|_| "The network message could not be authenticated.".to_string())?;
+    serde_json::from_slice(&plaintext)
+        .map_err(|error| format!("The network message had an invalid format: {error}"))
+}
+
+fn encrypt_join_decision(
+    request: &JoinRequestPacket,
+    approved: bool,
+    group: Option<&Group>,
+) -> Result<JoinDecisionPacket, String> {
+    let requester_key = decode_public_key(&request.public_key)?;
+    let secret = random_secret();
+    let public_key = PublicKey::from(&secret);
+    let shared = secret.diffie_hellman(&requester_key);
+    if shared.as_bytes().iter().all(|byte| *byte == 0) {
+        return Err("The join request used an invalid encryption key.".into());
+    }
+
+    let cipher = ChaCha20Poly1305::new_from_slice(&join_approval_key(
+        shared.as_bytes(),
+        &request.request_id,
+    ))
+    .map_err(|_| "Could not initialize join approval encryption.".to_string())?;
+    let nonce_bytes = Uuid::new_v4().as_bytes()[..12].to_vec();
+    let body = serde_json::to_vec(&JoinDecisionBody {
+        approved,
+        group: group.cloned(),
+    })
+    .map_err(|error| format!("Could not encode the join approval: {error}"))?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            AeadPayload {
+                msg: &body,
+                aad: request.request_id.as_bytes(),
+            },
+        )
+        .map_err(|_| "Could not encrypt the join approval.".to_string())?;
+    Ok(JoinDecisionPacket {
+        request_id: request.request_id.clone(),
+        public_key: encode_hex(public_key.as_bytes()),
+        nonce: encode_hex(&nonce_bytes),
+        ciphertext: encode_hex(&ciphertext),
+    })
+}
+
+fn decrypt_join_decision(
+    packet: &JoinDecisionPacket,
+    request_id: &str,
+    secret: &StaticSecret,
+) -> Result<JoinDecisionBody, String> {
+    if packet.request_id != request_id {
+        return Err("The join approval did not match this request.".into());
+    }
+    let host_key = decode_public_key(&packet.public_key)?;
+    let shared = secret.diffie_hellman(&host_key);
+    if shared.as_bytes().iter().all(|byte| *byte == 0) {
+        return Err("The host returned an invalid encryption key.".into());
+    }
+    let nonce_bytes = decode_hex(&packet.nonce)?;
+    if nonce_bytes.len() != 12 {
+        return Err("The host returned an invalid approval nonce.".into());
+    }
+    let cipher = ChaCha20Poly1305::new_from_slice(&join_approval_key(
+        shared.as_bytes(),
+        request_id,
+    ))
+    .map_err(|_| "Could not initialize join approval decryption.".to_string())?;
+    let ciphertext = decode_hex(&packet.ciphertext)?;
+    let body = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            AeadPayload {
+                msg: &ciphertext,
+                aad: request_id.as_bytes(),
+            },
+        )
+        .map_err(|_| "The join approval could not be authenticated.".to_string())?;
+    serde_json::from_slice(&body)
+        .map_err(|error| format!("The host returned an invalid join approval: {error}"))
+}
+
+fn join_approval_key(shared_secret: &[u8], request_id: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"C-LAN join approval v1");
+    hasher.update(shared_secret);
+    hasher.update(request_id.as_bytes());
+    hasher.finalize().into()
+}
+
+fn random_secret() -> StaticSecret {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    StaticSecret::from(bytes)
+}
+
+fn decode_public_key(encoded: &str) -> Result<PublicKey, String> {
+    let bytes = decode_hex(encoded)?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "The join request had an invalid public key.".to_string())?;
+    Ok(PublicKey::from(bytes))
+}
+
+fn write_payload(stream: &mut TcpStream, group: &Group, payload: WirePayload) -> Result<(), String> {
+    let frame = encrypt_payload(group, payload)?;
+    write_packet(stream, NetworkPacket::Encrypted(frame))
+}
+
+fn write_packet(stream: &mut TcpStream, packet: NetworkPacket) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&packet)
+        .map_err(|error| format!("Could not encode the network packet: {error}"))?;
+    if bytes.len() > MAX_FRAME_SIZE {
+        return Err("The network packet is too large.".into());
+    }
+    let length = (bytes.len() as u32).to_be_bytes();
+    stream
+        .write_all(&length)
+        .and_then(|_| stream.write_all(&bytes))
+        .map_err(|error| format!("Could not send the network packet: {error}"))
+}
+
+fn read_packet(stream: &mut TcpStream) -> Result<NetworkPacket, String> {
+    let mut length_bytes = [0u8; 4];
+    stream
+        .read_exact(&mut length_bytes)
+        .map_err(|error| format!("Could not read the network packet: {error}"))?;
+    let length = u32::from_be_bytes(length_bytes) as usize;
+    if length == 0 || length > MAX_FRAME_SIZE {
+        return Err("The peer sent an invalid network packet.".into());
+    }
+    let mut bytes = vec![0u8; length];
+    stream
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("Could not read the network packet: {error}"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("The peer sent an invalid network packet: {error}"))
+}
+
+fn collect_files(
+    path: &Path,
+    parent: Option<&Path>,
+    collected: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not access {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_file() {
+        let relative = match parent {
+            Some(root) => path
+                .strip_prefix(root)
+                .map_err(|_| "A selected file is outside its folder.".to_string())?
+                .to_string_lossy()
+                .into_owned(),
+            None => path
+                .file_name()
+                .and_then(|part| part.to_str())
+                .ok_or_else(|| "A selected file has an invalid name.".to_string())?
+                .to_string(),
+        };
+        collected.push((path.to_path_buf(), relative));
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        let root = parent.unwrap_or(path);
+        let mut children = fs::read_dir(path)
+            .map_err(|error| format!("Could not read folder {}: {error}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Could not read folder contents: {error}"))?;
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            collect_files(&child.path(), Some(root), collected)?;
+        }
+    }
+    Ok(())
+}
+
+fn safe_relative_path(path: &str) -> Option<String> {
+    let components = path
+        .split(['/', '\\'])
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect::<Vec<_>>();
+    if components.is_empty()
+        || components
+            .iter()
+            .any(|component| *component == ".." || component.contains(':') || component.contains('\0'))
+    {
+        None
+    } else {
+        Some(components.join("/"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decrypt_join_decision, encrypt_join_decision, normalize_code, random_secret,
+        safe_relative_path, Group, JoinRequestPacket,
+    };
+
+    #[test]
+    fn normalizes_group_codes() {
+        assert_eq!(
+            normalize_code(" abcd-1234 abcd-1234 abcd-1234 abcd-1234 "),
+            Ok("ABCD1234ABCD1234ABCD1234ABCD1234".into())
+        );
+        assert!(normalize_code("not-a-code").is_err());
+    }
+
+    #[test]
+    fn normalizes_safe_paths_and_rejects_traversal() {
+        assert_eq!(
+            safe_relative_path(r"folder\child\file.txt"),
+            Some("folder/child/file.txt".into())
+        );
+        assert_eq!(safe_relative_path("../outside.txt"), None);
+        assert_eq!(safe_relative_path(r"C:\outside.txt"), None);
+    }
+
+    #[test]
+    fn encrypts_group_access_for_approved_join_requests() {
+        let secret = random_secret();
+        let request = JoinRequestPacket {
+            request_id: "request-1".into(),
+            group_id: "group-1".into(),
+            device_id: "device-1".into(),
+            device_name: "New device".into(),
+            public_key: super::encode_hex(super::PublicKey::from(&secret).as_bytes()),
+        };
+        let group = Group {
+            id: request.group_id.clone(),
+            name: "Test group".into(),
+            code: "0123456789ABCDEF0123456789ABCDEF".into(),
+            created_at: 1,
+        };
+        let packet = encrypt_join_decision(&request, true, Some(&group)).unwrap();
+        let decision =
+            decrypt_join_decision(&packet, &request.request_id, &secret).unwrap();
+        assert!(decision.approved);
+        assert_eq!(decision.group.unwrap().code, group.code);
+        assert!(decrypt_join_decision(&packet, "different-request", &secret).is_err());
+    }
+}
+
+fn hash_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|error| format!("Could not read file for verification: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let length = file
+            .read(&mut buffer)
+            .map_err(|error| format!("Could not verify the file: {error}"))?;
+        if length == 0 {
+            break;
+        }
+        hasher.update(&buffer[..length]);
+    }
+    Ok(encode_hex(&hasher.finalize()))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
+    if value.len() % 2 != 0 {
+        return Err("The network message contains invalid data.".into());
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let high = hex_digit(pair[0])?;
+            let low = hex_digit(pair[1])?;
+            Ok((high << 4) | low)
+        })
+        .collect()
+}
+
+fn hex_digit(value: u8) -> Result<u8, String> {
+    match value {
+        b'0'..=b'9' => Ok(value - b'0'),
+        b'a'..=b'f' => Ok(value - b'a' + 10),
+        b'A'..=b'F' => Ok(value - b'A' + 10),
+        _ => Err("The network message contains invalid data.".into()),
+    }
+}

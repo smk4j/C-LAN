@@ -2184,3 +2184,61 @@ textarea:focus-visible {
     transition-duration: 0.01ms !important;
   }
 }
+
+.load-more-button {
+  align-self: center;
+  margin: 4px 0 10px;
+}
+
+.message-copy-button {
+  margin-left: auto;
+}
+
+.clipboard-toolbar {
+  margin-bottom: 12px;
+}
+
+.clipboard-search-input {
+  width: 100%;
+  min-height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--text-heading);
+  background: var(--input-bg);
+}
+
+.pinned-badge {
+  margin-left: 8px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  color: var(--accent);
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+}
+
+.preview-modal {
+  width: min(960px, calc(100vw - 32px));
+}
+
+.preview-body {
+  margin-top: 12px;
+  max-height: 70vh;
+  overflow: auto;
+}
+
+.preview-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
+.preview-pdf {
+  width: 100%;
+  min-height: 65vh;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+}

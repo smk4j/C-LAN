@@ -61,6 +61,8 @@ pub struct ChatMessage {
     pub sender_name: String,
     pub body: String,
     pub sent_at: u64,
+    #[serde(default)]
+    pub saved: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,6 +140,8 @@ pub struct ClipboardEntry {
     pub image: Option<String>,
     #[serde(default)]
     pub image_path: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
     pub created_at: u64,
 }
 
@@ -600,6 +604,41 @@ impl LanService {
         Ok(results)
     }
 
+    pub fn connect_manual_peer(&self, host: String) -> Result<String, String> {
+        let host = host.trim().to_string();
+        if host.is_empty() {
+            return Err("Enter an IP address.".into());
+        }
+        let addr: SocketAddr = if host.contains(':') {
+            host.parse().map_err(|_| "Enter a valid IP address or IP:port.".to_string())?
+        } else {
+            format!("{host}:{TCP_PORT}")
+                .parse()
+                .map_err(|_| "Enter a valid IP address.".to_string())?
+        };
+        let groups = self.lock_data()?.groups.clone();
+        if groups.is_empty() {
+            return Err("Create or join a group first.".into());
+        }
+        let mut ok = 0usize;
+        for group in groups {
+            let peer = Peer {
+                device_id: format!("manual-{addr}"),
+                device_name: host.clone(),
+                address: addr,
+                groups: vec![],
+                last_seen: Instant::now(),
+            };
+            if self.request_sync(&peer, &group, WirePayload::SyncRequest).is_ok() {
+                ok += 1;
+            }
+        }
+        if ok == 0 {
+            return Err("Could not sync with that host. Make sure C-LAN is open there on the same network.".into());
+        }
+        Ok(format!("Connected. Synced {ok} group(s)."))
+    }
+
     pub fn request_group_join(&self, group_id: String) -> Result<String, String> {
         let peer = self
             .inner
@@ -860,6 +899,7 @@ impl LanService {
             sender_name: profile.name,
             body: body.to_string(),
             sent_at: now_millis(),
+            saved: false,
         };
         data.messages.push(message.clone());
         self.persist_locked(&data)?;
@@ -887,12 +927,38 @@ impl LanService {
             sender_name: profile.name,
             body: body.to_string(),
             sent_at: now_millis(),
+            saved: false,
         };
         data.messages.push(message.clone());
         self.persist_locked(&data)?;
         drop(data);
         self.emit_update();
         Ok(message)
+    }
+
+    pub fn toggle_message_saved(&self, message_id: String) -> Result<bool, String> {
+        let mut data = self.lock_data()?;
+        let message = data.messages.iter_mut().find(|message| message.id == message_id)
+            .ok_or_else(|| "Message not found.".to_string())?;
+        message.saved = !message.saved;
+        let saved = message.saved;
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        Ok(saved)
+    }
+
+    pub fn delete_message(&self, message_id: String) -> Result<(), String> {
+        let mut data = self.lock_data()?;
+        let before = data.messages.len();
+        data.messages.retain(|message| message.id != message_id);
+        if data.messages.len() == before {
+            return Err("Message not found.".into());
+        }
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        Ok(())
     }
 
     pub fn save_clipboard_entry(
@@ -925,13 +991,26 @@ impl LanService {
             text,
             image,
             image_path,
+            pinned: false,
             created_at: now_millis(),
         };
         let mut data = self.lock_data()?;
         data.clipboard_entries.push(entry.clone());
+        // Auto-expire old unpinned items (30 days), keep RAM/disk bounded.
+        let cutoff = now_millis().saturating_sub(30 * 24 * 60 * 60 * 1000);
+        let mut expired_paths = Vec::new();
+        data.clipboard_entries.retain(|item| {
+            let keep = item.pinned || item.created_at >= cutoff;
+            if !keep {
+                if let Some(path) = &item.image_path { expired_paths.push(path.clone()); }
+            }
+            keep
+        });
+        for path in expired_paths { let _ = fs::remove_file(path); }
+
         const MAX_CLIPBOARD_ENTRIES: usize = 40;
         if data.clipboard_entries.len() > MAX_CLIPBOARD_ENTRIES {
-            data.clipboard_entries.sort_by_key(|item| item.created_at);
+            data.clipboard_entries.sort_by_key(|item| (item.pinned, item.created_at));
             let excess = data.clipboard_entries.len() - MAX_CLIPBOARD_ENTRIES;
             let removed: Vec<ClipboardEntry> = data.clipboard_entries.drain(..excess).collect();
             for old in removed {
@@ -973,6 +1052,15 @@ impl LanService {
             return Ok(image.clone());
         }
         Err("Clipboard image not found.".into())
+    }
+
+    pub fn toggle_clipboard_pin(&self, id: String) -> Result<(), String> {
+        let mut data = self.lock_data()?;
+        let entry = data.clipboard_entries.iter_mut().find(|entry| entry.id == id)
+            .ok_or_else(|| "Clipboard item not found.".to_string())?;
+        entry.pinned = !entry.pinned;
+        self.persist_locked(&data)?;
+        Ok(())
     }
 
     pub fn remove_clipboard_entry(&self, id: String) -> Result<(), String> {
@@ -1079,6 +1167,37 @@ impl LanService {
         }
         self.emit_update();
         Ok(transfers)
+    }
+
+    pub fn get_file_preview(&self, file_id: String) -> Result<String, String> {
+        let (source, name) = {
+            let data = self.lock_data()?;
+            let file = data
+                .files
+                .iter()
+                .find(|file| file.transfer.id == file_id)
+                .ok_or_else(|| "That file is not available.".to_string())?;
+            let source = file
+                .source_path
+                .clone()
+                .ok_or_else(|| "That file has not finished downloading.".to_string())?;
+            (source, file.transfer.name.clone())
+        };
+        let metadata = fs::metadata(&source)
+            .map_err(|error| format!("Could not read file: {error}"))?;
+        if metadata.len() > 10 * 1024 * 1024 {
+            return Err("Preview is limited to 10 MB.".into());
+        }
+        let bytes = fs::read(&source).map_err(|error| format!("Could not read file: {error}"))?;
+        let lower = name.to_lowercase();
+        let mime = if lower.ends_with(".png") { "image/png" }
+            else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+            else if lower.ends_with(".gif") { "image/gif" }
+            else if lower.ends_with(".webp") { "image/webp" }
+            else if lower.ends_with(".pdf") { "application/pdf" }
+            else { "application/octet-stream" };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(format!("data:{mime};base64,{encoded}"))
     }
 
     pub fn export_file(&self, file_id: String, destination: String) -> Result<(), String> {

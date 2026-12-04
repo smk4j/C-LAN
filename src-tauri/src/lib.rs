@@ -70,12 +70,32 @@ fn save_note(service: State<'_, LanService>, body: String) -> Result<ChatMessage
 }
 
 #[tauri::command]
+fn toggle_message_saved(service: State<'_, LanService>, message_id: String) -> Result<bool, String> {
+    service.toggle_message_saved(message_id)
+}
+
+#[tauri::command]
+fn delete_message(service: State<'_, LanService>, message_id: String) -> Result<(), String> {
+    service.delete_message(message_id)
+}
+
+#[tauri::command]
+fn connect_manual_peer(service: State<'_, LanService>, host: String) -> Result<String, String> {
+    service.connect_manual_peer(host)
+}
+
+#[tauri::command]
 fn share_files(
     service: State<'_, LanService>,
     group_id: String,
     paths: Vec<String>,
 ) -> Result<Vec<FileTransfer>, String> {
     service.send_paths(group_id, paths)
+}
+
+#[tauri::command]
+fn get_file_preview(service: State<'_, LanService>, file_id: String) -> Result<String, String> {
+    service.get_file_preview(file_id)
 }
 
 #[tauri::command]
@@ -128,6 +148,11 @@ fn search_chat(
 }
 
 #[tauri::command]
+fn toggle_clipboard_pin(service: State<'_, LanService>, id: String) -> Result<(), String> {
+    service.toggle_clipboard_pin(id)
+}
+
+#[tauri::command]
 fn remove_clipboard_entry(service: State<'_, LanService>, id: String) -> Result<(), String> {
     service.remove_clipboard_entry(id)
 }
@@ -160,11 +185,16 @@ pub fn run() {
             reject_join_request,
             send_message,
             save_note,
+            toggle_message_saved,
+            delete_message,
+            connect_manual_peer,
             share_files,
+            get_file_preview,
             export_file,
             save_clipboard_entry,
             get_clipboard_entries,
             get_clipboard_image,
+            toggle_clipboard_pin,
             remove_clipboard_entry,
             clear_clipboard_entries,
             get_older_messages,

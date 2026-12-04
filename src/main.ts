@@ -81,6 +81,7 @@ type ClipboardEntry = {
   kind: string;
   text: string | null;
   image: string | null;
+  imagePath?: string | null;
   createdAt: number;
 };
 
@@ -181,10 +182,15 @@ let toastMessage = "";
 let toastTimer = 0;
 let searchQuery = "";
 let searchGroupId: string | null = null;
+let searchResults: SearchResult[] = [];
+let searchTimer = 0;
 let memberDialogGroupId: string | null = null;
 let groupSettingsGroupId: string | null = null;
 let deleteGroupId: string | null = null;
 let clipboardEntries: ClipboardEntry[] = [];
+const clipboardImageCache = new Map<string, string>();
+let clipboardVisibleCount = 40;
+const olderMessagesLoadedExhausted = new Set<string>();
 
 function applySnapshot(snapshot: Snapshot): void {
   state.profile = snapshot.profile;
@@ -241,8 +247,58 @@ function clipboardImageSignature(rgba: Uint8Array, width: number, height: number
   return `${width}x${height}:${rgba.length}:${hash >>> 0}`;
 }
 
+async function loadOlderMessages(groupId: string): Promise<void> {
+  const list = state.messages
+    .filter((message) => message.groupId === groupId)
+    .sort((a, b) => a.sentAt - b.sentAt || a.id.localeCompare(b.id));
+  const first = list[0];
+  if (!first) {
+    olderMessagesLoadedExhausted.add(groupId);
+    return;
+  }
+  const older = await invokeBackend<Message[]>("get_older_messages", {
+    groupId,
+    beforeSentAt: first.sentAt,
+    beforeId: first.id,
+    limit: 100,
+  });
+  if (!older.length) {
+    olderMessagesLoadedExhausted.add(groupId);
+    return;
+  }
+  const known = new Set(state.messages.map((message) => message.id));
+  for (const message of older) {
+    if (!known.has(message.id)) state.messages.push(message);
+  }
+  state.messages.sort((a, b) => a.sentAt - b.sentAt || a.id.localeCompare(b.id));
+  if (older.length < 100) olderMessagesLoadedExhausted.add(groupId);
+}
+
 async function refreshClipboardEntries(): Promise<void> {
-  clipboardEntries = await invokeBackend<ClipboardEntry[]>("get_clipboard_entries");
+  const entries = await invokeBackend<ClipboardEntry[]>("get_clipboard_entries");
+  for (const entry of entries) {
+    if (entry.kind === "image" && !entry.image) {
+      const cached = clipboardImageCache.get(entry.id);
+      if (cached) entry.image = cached;
+    }
+  }
+  clipboardEntries = entries;
+}
+
+async function loadVisibleClipboardImages(): Promise<void> {
+  const visible = clipboardEntries.slice(-clipboardVisibleCount);
+  const missing = visible.filter((entry) => entry.kind === "image" && !entry.image && entry.imagePath);
+  if (!missing.length) return;
+  await Promise.all(missing.map(async (entry) => {
+    try {
+      const dataUrl = await invokeBackend<string>("get_clipboard_image", { id: entry.id });
+      clipboardImageCache.set(entry.id, dataUrl);
+      entry.image = dataUrl;
+    } catch (error) {
+      console.error("Could not load clipboard image.", error);
+    }
+  }));
+  render();
 }
 
 function stopClipboardPolling(): void {
@@ -260,8 +316,11 @@ function startClipboardPolling(): void {
     clipboardPollTick += 1;
     const textOnly = clipboardPollTick % 6 !== 0;
     void captureMyClipboard({ silent: true, textOnly })
-      .then((saved) => {
-        if (saved) render();
+      .then(async (saved) => {
+        if (saved) {
+          await loadVisibleClipboardImages();
+          render();
+        }
       })
       .catch((error: unknown) => {
         console.error("Could not poll the system clipboard.", error);
@@ -792,14 +851,18 @@ function clipboardEntryRowMarkup(entry: ClipboardEntry): string {
   const preview = entry.kind === "image" ? "" : (entry.text ?? "");
   const avatarSource = entry.kind === "image" ? "" : (entry.text ?? "").trim().split(/\s+/)[0] ?? "";
   const avatar = entry.kind === "image"
-    ? `<img class="clipboard-thumb" src="${escapeHtml(entry.image ?? "")}" alt="Clipboard image" />`
+    ? (entry.image
+        ? `<img class="clipboard-thumb" src="${escapeHtml(entry.image)}" alt="Clipboard image" loading="lazy" decoding="async" />`
+        : `<span>${icon("clipboard", 14)}</span>`)
     : escapeHtml(initials(avatarSource));
   const body = entry.kind === "image"
-    ? `<img class="clipboard-image" src="${escapeHtml(entry.image ?? "")}" alt="Clipboard image" />`
+    ? (entry.image
+        ? `<img class="clipboard-image" src="${escapeHtml(entry.image)}" alt="Clipboard image" loading="lazy" decoding="async" />`
+        : `<p class="muted-note">Loading image preview...</p>`)
     : `<p>${escapeHtml(preview)}</p>`;
   const localNote = entry.kind === "image" ? "Image copied to this device" : "Copied to this device";
   const copyButton =
-    (entry.kind === "text" && entry.text) || (entry.kind === "image" && entry.image)
+    (entry.kind === "text" && entry.text) || (entry.kind === "image" && (entry.image || entry.imagePath))
       ? `<button class="icon-button small" data-action="copy-clipboard-entry" data-entry-id="${escapeHtml(entry.id)}" aria-label="Copy clipboard item again" title="Copy again">${icon("copy", 14)}</button>`
       : "";
   const removeButton = `<button class="icon-button small" data-action="remove-clipboard-entry" data-entry-id="${escapeHtml(entry.id)}" aria-label="Remove clipboard item" title="Remove">${icon("close", 14)}</button>`;
@@ -824,15 +887,20 @@ function clipboardEntriesMarkup(): string {
       </div>
     `;
   }
-  const entries = clipboardEntries.map((entry) => clipboardEntryRowMarkup(entry));
+  const visible = clipboardEntries.slice(-clipboardVisibleCount);
+  const hasMore = clipboardEntries.length > visible.length;
+  const entries = visible.map((entry) => clipboardEntryRowMarkup(entry));
   return `
     <div class="message-list">
+      ${hasMore ? `<button class="button button-secondary load-more-button" data-action="load-more-clipboard">Load older clipboard items</button>` : ""}
       ${entries.join("")}
     </div>
   `;
 }
 
 function messageList(messages: Message[], selfChat = false): string {
+  const groupId = "self";
+  const canLoadOlder = selfChat && messages.length >= 100 && !olderMessagesLoadedExhausted.has(groupId);
   if (!messages.length) {
     return `
       <div class="empty-chat">
@@ -844,6 +912,7 @@ function messageList(messages: Message[], selfChat = false): string {
   }
   return `
     <div class="message-list">
+      ${canLoadOlder ? `<button class="button button-secondary load-more-button" data-action="load-older-messages" data-group-id="self">Load older messages</button>` : ""}
       ${messages
         .map(
           (message) => `
@@ -858,10 +927,11 @@ function messageList(messages: Message[], selfChat = false): string {
   `;
 }
 
-function conversationList(messages: Message[], files: FileTransfer[]): string {
+function conversationList(messages: Message[], files: FileTransfer[], groupId = ""): string {
   if (!messages.length && !files.length) {
     return messageList([], false);
   }
+  const canLoadOlder = groupId && messages.length >= 100 && !olderMessagesLoadedExhausted.has(groupId);
 
   const senderNames = new Map(
     messages.map((message) => [message.senderId, message.senderName]),
@@ -883,6 +953,7 @@ function conversationList(messages: Message[], files: FileTransfer[]): string {
 
   return `
     <div class="conversation-list">
+      ${canLoadOlder ? `<button class="button button-secondary load-more-button" data-action="load-older-messages" data-group-id="${escapeHtml(groupId)}">Load older messages</button>` : ""}
       ${items
         .map((item) => {
           const isMessage = item.kind === "message";
@@ -932,62 +1003,18 @@ function conversationList(messages: Message[], files: FileTransfer[]): string {
 }
 
 function searchResultsMarkup(query: string): string {
-  const term = query.trim().toLocaleLowerCase();
+  const term = query.trim();
   if (!term) {
     return `<p class="search-empty">${searchGroupId ? "Search messages and shared file names in this group." : "Search across messages and shared file names."}</p>`;
   }
-
-  const groupNames = new Map(state.rooms.map((room) => [room.id, room.name]));
-  const results: SearchResult[] = [
-    ...state.messages.filter((message) => !searchGroupId || message.groupId === searchGroupId).flatMap((message) => {
-      const groupName =
-        message.groupId === "self"
-          ? "My messages"
-          : (groupNames.get(message.groupId) ?? "Group");
-      const searchText =
-        `${message.body} ${message.senderName} ${searchGroupId ? "" : groupName}`.toLocaleLowerCase();
-      return searchText.includes(term)
-        ? [
-            {
-              itemId: message.id,
-              groupId: message.groupId,
-              groupName,
-              sentAt: message.sentAt,
-              kind: "message" as const,
-              title: message.body,
-              detail: `Message · ${message.senderName}`,
-            },
-          ]
-        : [];
-    }),
-    ...state.files.filter((file) => !searchGroupId || file.groupId === searchGroupId).flatMap((file) => {
-      const groupName = groupNames.get(file.groupId) ?? "Group";
-      const searchText =
-        `${file.name} ${file.relativePath} ${searchGroupId ? "" : groupName}`.toLocaleLowerCase();
-      return searchText.includes(term)
-        ? [
-            {
-              itemId: file.id,
-              groupId: file.groupId,
-              groupName,
-              sentAt: file.sentAt,
-              kind: "file" as const,
-              title: file.relativePath,
-              detail: `Shared file · ${formatBytes(file.size)}`,
-            },
-          ]
-        : [];
-    }),
-  ].sort((first, second) => second.sentAt - first.sentAt || first.itemId.localeCompare(second.itemId));
-  const visibleResults = results.slice(0, 100);
-  if (!visibleResults.length) {
-    return `<p class="search-empty">No messages or files match “${escapeHtml(query.trim())}”.</p>`;
+  if (!searchResults.length) {
+    return `<p class="search-empty">No messages or files match “${escapeHtml(term)}”.</p>`;
   }
 
   return `
-    <p class="search-result-count">${results.length > visibleResults.length ? `Showing ${visibleResults.length} of ${results.length} results` : `${results.length} ${results.length === 1 ? "result" : "results"}`}</p>
+    <p class="search-result-count">${searchResults.length} ${searchResults.length === 1 ? "result" : "results"}</p>
     <div class="search-result-list">
-      ${visibleResults
+      ${searchResults
         .map((result) => {
           const time = new Date(result.sentAt).toLocaleString([], {
             month: "short",
@@ -1029,7 +1056,7 @@ function groupContent(room: Group): string {
       </header>
       <div class="group-scroll" data-room-id="${escapeHtml(room.id)}">
         <div class="group-preview-banner">${icon("lock", 15)} <span>Messages and files are encrypted with this group's invite code.</span></div>
-        ${conversationList(messages, files)}
+        ${conversationList(messages, files, room.id)}
       </div>
       ${composer(room.id, "Write a message...")}
     </section>
@@ -1355,6 +1382,7 @@ appRoot.addEventListener("click", (event) => {
   if (action === "open-search") {
     searchGroupId = null;
     searchQuery = "";
+    searchResults = [];
     modal = "search";
     render();
     appRoot.querySelector<HTMLInputElement>("#global-search")?.focus();
@@ -1363,6 +1391,7 @@ appRoot.addEventListener("click", (event) => {
   if (action === "open-group-search" && target.dataset.groupId) {
     searchGroupId = target.dataset.groupId;
     searchQuery = "";
+    searchResults = [];
     modal = "search";
     render();
     appRoot.querySelector<HTMLInputElement>("#global-search")?.focus();
@@ -1418,17 +1447,31 @@ appRoot.addEventListener("click", (event) => {
     if (!groupId || !itemId) return;
     state.activeRoomId = groupId === "self" ? null : groupId;
     modal = null;
-    render();
-    const matchingItem = Array.from(
-      appRoot.querySelectorAll<HTMLElement>("[data-item-id]"),
-    ).find((item) => item.dataset.itemId === itemId);
-    if (matchingItem) {
-      matchingItem.scrollIntoView({ behavior: "smooth", block: "center" });
-      matchingItem.classList.add("is-search-highlight");
-      window.setTimeout(() => matchingItem.classList.remove("is-search-highlight"), 1800);
-    } else {
-      showToast("That search result is no longer available.");
-    }
+    void (async () => {
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        render();
+        const matchingItem = Array.from(
+          appRoot.querySelectorAll<HTMLElement>("[data-item-id]"),
+        ).find((item) => item.dataset.itemId === itemId);
+        if (matchingItem) {
+          matchingItem.scrollIntoView({ behavior: "smooth", block: "center" });
+          matchingItem.classList.add("is-search-highlight");
+          window.setTimeout(() => matchingItem.classList.remove("is-search-highlight"), 1800);
+          return;
+        }
+        const key = groupId;
+        if (olderMessagesLoadedExhausted.has(key)) break;
+        const beforeCount = state.messages.filter((m) => m.groupId === groupId).length;
+        await loadOlderMessages(groupId);
+        const afterCount = state.messages.filter((m) => m.groupId === groupId).length;
+        if (afterCount === beforeCount) break;
+      }
+      render();
+      showToast("Loaded older messages, but that item is not in the current view.");
+    })().catch((error: unknown) => {
+      console.error("Could not open search result.", error);
+      showToast(errorText(error));
+    });
     return;
   }
   if (action === "create") {
@@ -1592,7 +1635,9 @@ appRoot.addEventListener("click", (event) => {
     startClipboardPolling();
     render();
     void refreshClipboardEntries()
-      .then(() => captureMyClipboard({ silent: true }))
+      .then(() => captureMyClipboard({ silent: true, textOnly: false }))
+      .then(() => refreshClipboardEntries())
+      .then(() => loadVisibleClipboardImages())
       .then(() => render())
       .catch((error: unknown) => {
         console.error("Could not load clipboard entries.", error);
@@ -1600,8 +1645,25 @@ appRoot.addEventListener("click", (event) => {
       });
     return;
   }
+  if (action === "load-more-clipboard") {
+    clipboardVisibleCount += 40;
+    void loadVisibleClipboardImages().then(() => render());
+    return;
+  }
+  if (action === "load-older-messages" && target.dataset.groupId) {
+    const groupId = target.dataset.groupId;
+    void loadOlderMessages(groupId)
+      .then(() => render())
+      .catch((error: unknown) => {
+        console.error("Could not load older messages.", error);
+        showToast(errorText(error));
+      });
+    return;
+  }
   if (action === "capture-clipboard") {
     void captureMyClipboard()
+      .then(() => refreshClipboardEntries())
+      .then(() => loadVisibleClipboardImages())
       .then(() => render())
       .catch((error: unknown) => {
         console.error("Could not capture the clipboard.", error);
@@ -1619,12 +1681,18 @@ appRoot.addEventListener("click", (event) => {
           showToast("Clipboard item copied.");
           return;
         }
-        if (entry.kind === "image" && entry.image) {
-          const { rgba, width, height } = await dataUrlToRgba(entry.image);
-          const image = await TauriImage.new(rgba, width, height);
-          await writeImage(image);
-          showToast("Clipboard image copied.");
-          return;
+        if (entry.kind === "image") {
+          if (!entry.image && entry.imagePath) {
+            entry.image = await invokeBackend<string>("get_clipboard_image", { id: entry.id });
+            clipboardImageCache.set(entry.id, entry.image);
+          }
+          if (entry.image) {
+            const { rgba, width, height } = await dataUrlToRgba(entry.image);
+            const image = await TauriImage.new(rgba, width, height);
+            await writeImage(image);
+            showToast("Clipboard image copied.");
+            return;
+          }
         }
         showToast("That clipboard item can't be copied.");
       } catch (error) {
@@ -1734,10 +1802,27 @@ appRoot.addEventListener("input", (event) => {
   }
   if (target.id !== "global-search") return;
   searchQuery = target.value;
-  const results = appRoot.querySelector<HTMLElement>("#search-results");
-  if (results) {
-    results.innerHTML = searchResultsMarkup(searchQuery);
+  window.clearTimeout(searchTimer);
+  const query = searchQuery.trim();
+  const gid = searchGroupId;
+  if (!query) {
+    searchResults = [];
+    const results = appRoot.querySelector<HTMLElement>("#search-results");
+    if (results) results.innerHTML = searchResultsMarkup(searchQuery);
+    return;
   }
+  searchTimer = window.setTimeout(() => {
+    void invokeBackend<SearchResult[]>("search_chat", { query, groupId: gid })
+      .then((items) => {
+        if (searchQuery.trim() !== query || searchGroupId !== gid) return;
+        searchResults = items;
+        const results = appRoot.querySelector<HTMLElement>("#search-results");
+        if (results) results.innerHTML = searchResultsMarkup(searchQuery);
+      })
+      .catch((error: unknown) => {
+        console.error("Search failed.", error);
+      });
+  }, 200);
 });
 
 appRoot.addEventListener("submit", async (event) => {

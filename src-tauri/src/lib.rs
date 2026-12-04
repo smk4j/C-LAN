@@ -1,7 +1,8 @@
 mod network;
 
 use network::{
-    ChatMessage, ClipboardEntry, DeviceProfile, FileTransfer, Group, LanService, Snapshot,
+    ChatMessage, ClipboardEntry, DeviceProfile, FileTransfer, Group, LanService, SearchResultItem,
+    Snapshot,
 };
 use tauri::{Manager, State};
 
@@ -102,6 +103,31 @@ fn get_clipboard_entries(service: State<'_, LanService>) -> Result<Vec<Clipboard
 }
 
 #[tauri::command]
+fn get_clipboard_image(service: State<'_, LanService>, id: String) -> Result<String, String> {
+    service.get_clipboard_image(id)
+}
+
+#[tauri::command]
+fn get_older_messages(
+    service: State<'_, LanService>,
+    group_id: String,
+    before_sent_at: u64,
+    before_id: String,
+    limit: usize,
+) -> Result<Vec<ChatMessage>, String> {
+    service.get_older_messages(group_id, before_sent_at, before_id, limit)
+}
+
+#[tauri::command]
+fn search_chat(
+    service: State<'_, LanService>,
+    query: String,
+    group_id: Option<String>,
+) -> Result<Vec<SearchResultItem>, String> {
+    service.search_chat(query, group_id)
+}
+
+#[tauri::command]
 fn remove_clipboard_entry(service: State<'_, LanService>, id: String) -> Result<(), String> {
     service.remove_clipboard_entry(id)
 }
@@ -138,8 +164,11 @@ pub fn run() {
             export_file,
             save_clipboard_entry,
             get_clipboard_entries,
+            get_clipboard_image,
             remove_clipboard_entry,
-            clear_clipboard_entries
+            clear_clipboard_entries,
+            get_older_messages,
+            search_chat
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -4,6 +4,7 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -104,6 +105,18 @@ pub struct OnlineMember {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SearchResultItem {
+    pub item_id: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub sent_at: u64,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub device_id: String,
     pub profile: Option<DeviceProfile>,
@@ -123,6 +136,8 @@ pub struct ClipboardEntry {
     pub kind: String,
     pub text: Option<String>,
     pub image: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
     pub created_at: u64,
 }
 
@@ -470,17 +485,119 @@ impl LanService {
                 .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
         });
 
+        let mut recent_messages: Vec<ChatMessage> = Vec::new();
+        {
+            let mut by_group: HashMap<String, Vec<ChatMessage>> = HashMap::new();
+            for message in data.messages {
+                by_group.entry(message.group_id.clone()).or_default().push(message);
+            }
+            for (_, mut list) in by_group {
+                list.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then_with(|| a.id.cmp(&b.id)));
+                let start = list.len().saturating_sub(100);
+                recent_messages.extend(list.into_iter().skip(start));
+            }
+            recent_messages.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then_with(|| a.id.cmp(&b.id)));
+        }
+
+        let mut files: Vec<FileTransfer> = data.files.into_iter().map(|file| file.transfer).collect();
+        files.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then_with(|| a.id.cmp(&b.id)));
+
         Ok(Snapshot {
             device_id: data.device_id,
             profile: data.profile,
             groups: data.groups,
-            messages: data.messages,
-            files: data.files.into_iter().map(|file| file.transfer).collect(),
+            messages: recent_messages,
+            files,
             nearby_groups,
             pending_join_requests,
             online_members,
             online_peers: peers.len(),
         })
+    }
+
+    pub fn get_older_messages(
+        &self,
+        group_id: String,
+        before_sent_at: u64,
+        before_id: String,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, String> {
+        let limit = limit.clamp(1, 200);
+        let data = self.lock_data()?;
+        let mut messages: Vec<ChatMessage> = data
+            .messages
+            .iter()
+            .filter(|message| message.group_id == group_id)
+            .filter(|message| {
+                message.sent_at < before_sent_at
+                    || (message.sent_at == before_sent_at && message.id < before_id)
+            })
+            .cloned()
+            .collect();
+        messages.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then_with(|| a.id.cmp(&b.id)));
+        let start = messages.len().saturating_sub(limit);
+        Ok(messages.into_iter().skip(start).collect())
+    }
+
+    pub fn search_chat(
+        &self,
+        query: String,
+        group_id: Option<String>,
+    ) -> Result<Vec<SearchResultItem>, String> {
+        let term = query.trim().to_lowercase();
+        if term.is_empty() {
+            return Ok(Vec::new());
+        }
+        let data = self.lock_data()?;
+        let mut group_names: HashMap<String, String> = data
+            .groups
+            .iter()
+            .map(|group| (group.id.clone(), group.name.clone()))
+            .collect();
+        group_names.insert("self".into(), "My messages".into());
+
+        let mut results: Vec<SearchResultItem> = Vec::new();
+        for message in &data.messages {
+            if let Some(gid) = &group_id {
+                if &message.group_id != gid { continue; }
+            }
+            let group_name = group_names.get(&message.group_id).cloned().unwrap_or_else(|| "Group".into());
+            let haystack = format!("{} {} {}", message.body, message.sender_name, if group_id.is_some() { "" } else { &group_name }).to_lowercase();
+            if haystack.contains(&term) {
+                results.push(SearchResultItem {
+                    item_id: message.id.clone(),
+                    group_id: message.group_id.clone(),
+                    group_name,
+                    sent_at: message.sent_at,
+                    kind: "message".into(),
+                    title: message.body.clone(),
+                    detail: format!("Message · {}", message.sender_name),
+                });
+            }
+        }
+
+        for file in &data.files {
+            if let Some(gid) = &group_id {
+                if &file.transfer.group_id != gid { continue; }
+            }
+            let group_name = group_names.get(&file.transfer.group_id).cloned().unwrap_or_else(|| "Group".into());
+            let haystack = format!("{} {} {}", file.transfer.name, file.transfer.relative_path, if group_id.is_some() { "" } else { &group_name }).to_lowercase();
+            if haystack.contains(&term) {
+                results.push(SearchResultItem {
+                    item_id: file.transfer.id.clone(),
+                    group_id: file.transfer.group_id.clone(),
+                    group_name,
+                    sent_at: file.transfer.sent_at,
+                    kind: "file".into(),
+                    title: file.transfer.relative_path.clone(),
+                    detail: format!("Shared file · {}", file.transfer.size),
+                });
+            }
+        }
+
+        results.sort_by(|a, b| b.sent_at.cmp(&a.sent_at).then_with(|| a.item_id.cmp(&b.item_id)));
+        results.truncate(100);
+        Ok(results)
     }
 
     pub fn request_group_join(&self, group_id: String) -> Result<String, String> {
@@ -784,21 +901,44 @@ impl LanService {
         text: Option<String>,
         image: Option<String>,
     ) -> Result<ClipboardEntry, String> {
+        let id = Uuid::new_v4().to_string();
+        let (image, image_path) = if kind == "image" {
+            if let Some(image_data) = image {
+                let bytes = decode_image_data_url(&image_data)?;
+                let dir = self.inner.data_dir.join("clipboard");
+                fs::create_dir_all(&dir)
+                    .map_err(|error| format!("Could not store clipboard image: {error}"))?;
+                let path = dir.join(format!("{id}.png"));
+                fs::write(&path, bytes)
+                    .map_err(|error| format!("Could not store clipboard image: {error}"))?;
+                (None, Some(path.to_string_lossy().to_string()))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let entry = ClipboardEntry {
-            id: Uuid::new_v4().to_string(),
+            id,
             kind,
             text,
             image,
+            image_path,
             created_at: now_millis(),
         };
         let mut data = self.lock_data()?;
         data.clipboard_entries.push(entry.clone());
         const MAX_CLIPBOARD_ENTRIES: usize = 40;
         if data.clipboard_entries.len() > MAX_CLIPBOARD_ENTRIES {
+            data.clipboard_entries.sort_by_key(|item| item.created_at);
             let excess = data.clipboard_entries.len() - MAX_CLIPBOARD_ENTRIES;
-            data.clipboard_entries
-                .sort_by_key(|item| item.created_at);
-            data.clipboard_entries.drain(..excess);
+            let removed: Vec<ClipboardEntry> = data.clipboard_entries.drain(..excess).collect();
+            for old in removed {
+                if let Some(path) = old.image_path {
+                    let _ = fs::remove_file(path);
+                }
+            }
         }
         self.persist_locked(&data)?;
         Ok(entry)
@@ -807,20 +947,64 @@ impl LanService {
     pub fn get_clipboard_entries(&self) -> Result<Vec<ClipboardEntry>, String> {
         let mut entries = self.lock_data()?.clipboard_entries.clone();
         entries.sort_by_key(|entry| entry.created_at);
+        // Don't send large base64 image payloads to frontend; images are loaded on demand.
+        for entry in &mut entries {
+            if entry.image_path.is_some() {
+                entry.image = None;
+            }
+        }
         Ok(entries)
+    }
+
+    pub fn get_clipboard_image(&self, id: String) -> Result<String, String> {
+        let data = self.lock_data()?;
+        let entry = data
+            .clipboard_entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| "Clipboard item not found.".to_string())?;
+        if let Some(path) = &entry.image_path {
+            let bytes = fs::read(path)
+                .map_err(|error| format!("Could not read clipboard image: {error}"))?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return Ok(format!("data:image/png;base64,{encoded}"));
+        }
+        if let Some(image) = &entry.image {
+            return Ok(image.clone());
+        }
+        Err("Clipboard image not found.".into())
     }
 
     pub fn remove_clipboard_entry(&self, id: String) -> Result<(), String> {
         let mut data = self.lock_data()?;
-        data.clipboard_entries.retain(|entry| entry.id != id);
+        let mut removed_path = None;
+        data.clipboard_entries.retain(|entry| {
+            if entry.id == id {
+                removed_path = entry.image_path.clone();
+                false
+            } else {
+                true
+            }
+        });
         self.persist_locked(&data)?;
+        if let Some(path) = removed_path {
+            let _ = fs::remove_file(path);
+        }
         Ok(())
     }
 
     pub fn clear_clipboard_entries(&self) -> Result<(), String> {
         let mut data = self.lock_data()?;
+        let paths: Vec<String> = data
+            .clipboard_entries
+            .iter()
+            .filter_map(|entry| entry.image_path.clone())
+            .collect();
         data.clipboard_entries.clear();
         self.persist_locked(&data)?;
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
         Ok(())
     }
 
@@ -1912,6 +2096,16 @@ fn valid_file_offer(offer: &FileOffer, group_id: &str) -> bool {
         && safe_relative_path(&offer.relative_path).is_some()
         && offer.sha256.len() == 64
         && offer.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn decode_image_data_url(data_url: &str) -> Result<Vec<u8>, String> {
+    let payload = data_url
+        .split_once(',')
+        .map(|(_, value)| value)
+        .ok_or_else(|| "Invalid clipboard image.".to_string())?;
+    base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|_| "Invalid clipboard image.".to_string())
 }
 
 fn now_millis() -> u64 {

@@ -1624,6 +1624,30 @@ function render(): void {
       previousGroupScroll.scrollTop <
       72;
   stopQrScanner();
+
+  // Beacon-driven snapshot refreshes re-render the whole app every few
+  // seconds. Preserve the focused field's value, caret and focus so modals
+  // with text inputs (delete confirmation, search, forms) stay usable.
+  const active = document.activeElement;
+  const activeField =
+    active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+      ? active
+      : null;
+  const focusId = activeField?.id ?? "";
+  let focusValue: string | null = null;
+  let focusStart: number | null = null;
+  let focusEnd: number | null = null;
+  if (activeField) {
+    focusValue = activeField.value;
+    try {
+      focusStart = activeField.selectionStart;
+      focusEnd = activeField.selectionEnd;
+    } catch {
+      focusStart = null;
+      focusEnd = null;
+    }
+  }
+
   if (!state.profile) {
     appRoot.innerHTML = `${setupView()}${toastMessage ? `<div class="toast" role="status">${escapeHtml(toastMessage)}</div>` : ""}`;
     return;
@@ -1639,6 +1663,29 @@ function render(): void {
       ${toastMessage ? `<div class="toast" role="status">${escapeHtml(toastMessage)}</div>` : ""}
     </div>
   `;
+
+  if (focusId && focusValue !== null) {
+    const restored = document.getElementById(focusId);
+    if (restored instanceof HTMLInputElement || restored instanceof HTMLTextAreaElement) {
+      restored.value = focusValue;
+      if (focusStart !== null && focusEnd !== null) {
+        try {
+          restored.setSelectionRange(focusStart, focusEnd);
+        } catch {
+          // Some input types do not support selection ranges.
+        }
+      }
+      restored.focus();
+      if (focusId === "confirm-group-name") {
+        const group = state.rooms.find((room) => room.id === deleteGroupId);
+        const button = restored
+          .closest("form")
+          ?.querySelector<HTMLButtonElement>('button[type="submit"]');
+        if (button) button.disabled = restored.value !== group?.name;
+      }
+    }
+  }
+
   const groupScroll = appRoot.querySelector<HTMLElement>(".group-scroll");
   if (groupScroll) {
     if (previousRoomId !== groupScroll.dataset.roomId || wasNearBottom) {

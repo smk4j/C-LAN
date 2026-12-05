@@ -8,8 +8,8 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
-    io::{ErrorKind, Read, Write},
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -29,6 +29,9 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(12);
 const JOIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PENDING_JOIN_REQUESTS: usize = 50;
 const MAX_GROUP_TOMBSTONES: usize = 128;
+/// Keep beacons below the typical network MTU so `sendto` does not fail
+/// with EMSGSIZE. Tombstones are rotated across beacons when there are many.
+const MAX_BEACON_BYTES: usize = 1200;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +66,8 @@ pub struct ChatMessage {
     pub sent_at: u64,
     #[serde(default)]
     pub saved: bool,
+    #[serde(default)]
+    pub delivered_to: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,6 +134,41 @@ pub struct Snapshot {
     pub pending_join_requests: Vec<PendingJoinRequest>,
     pub online_members: Vec<OnlineMember>,
     pub online_peers: usize,
+    pub diagnostics: NetworkDiagnostics,
+    pub transfers: Vec<TransferProgress>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDiagnostics {
+    pub tcp_listening: bool,
+    pub udp_bound: bool,
+    pub last_beacon_sent: Option<u64>,
+    pub last_beacon_received: Option<u64>,
+    pub last_error: Option<String>,
+    pub error_count: u64,
+    pub peers: Vec<PeerDiagnostics>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerDiagnostics {
+    pub device_id: String,
+    pub name: String,
+    pub address: String,
+    pub last_seen_seconds_ago: u64,
+    pub groups: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgress {
+    pub id: String,
+    pub name: String,
+    pub direction: String,
+    pub transferred: u64,
+    pub total: u64,
+    pub status: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,6 +183,8 @@ pub struct ClipboardEntry {
     #[serde(default)]
     pub pinned: bool,
     pub created_at: u64,
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -265,6 +307,16 @@ struct JoinRequestPacket {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct JoinByCodePacket {
+    request_id: String,
+    code_fingerprint: String,
+    device_id: String,
+    device_name: String,
+    public_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct JoinDecisionPacket {
     request_id: String,
     public_key: String,
@@ -284,6 +336,7 @@ struct JoinDecisionBody {
 enum NetworkPacket {
     Encrypted(EncryptedFrame),
     JoinRequest(JoinRequestPacket),
+    JoinByCode(JoinByCodePacket),
     JoinDecision(JoinDecisionPacket),
 }
 
@@ -314,6 +367,8 @@ enum WirePayload {
     FileOffer(FileOffer),
     FetchFile {
         file_id: String,
+        #[serde(default)]
+        from_index: u32,
     },
     FileChunk {
         file_id: String,
@@ -322,6 +377,13 @@ enum WirePayload {
     },
     FileEnd {
         file_id: String,
+    },
+    DeliveryAck {
+        message_id: String,
+        device_id: String,
+    },
+    ClipboardShare {
+        entry: ClipboardEntry,
     },
 }
 
@@ -333,6 +395,26 @@ struct EncryptedFrame {
     ciphertext: String,
 }
 
+#[derive(Default)]
+struct NetworkState {
+    tcp_listening: bool,
+    udp_bound: bool,
+    last_beacon_sent: Option<u64>,
+    last_beacon_received: Option<u64>,
+    last_error: Option<String>,
+    error_count: u64,
+}
+
+#[derive(Clone, Debug)]
+struct TransferProgressState {
+    name: String,
+    direction: String,
+    transferred: u64,
+    total: u64,
+    status: String,
+    cancelled: bool,
+}
+
 struct Inner {
     app: AppHandle,
     data_dir: PathBuf,
@@ -341,6 +423,9 @@ struct Inner {
     last_sync: Mutex<HashMap<(String, String), Instant>>,
     downloading: Mutex<HashSet<String>>,
     pending_joins: Mutex<HashMap<String, PendingJoin>>,
+    beacon_cursor: Mutex<usize>,
+    network_state: Mutex<NetworkState>,
+    transfers: Mutex<HashMap<String, TransferProgressState>>,
 }
 
 #[derive(Clone)]
@@ -378,6 +463,9 @@ impl LanService {
                 last_sync: Mutex::new(HashMap::new()),
                 downloading: Mutex::new(HashSet::new()),
                 pending_joins: Mutex::new(HashMap::new()),
+                beacon_cursor: Mutex::new(0),
+                network_state: Mutex::new(NetworkState::default()),
+                transfers: Mutex::new(HashMap::new()),
             }),
         };
         service.persist()?;
@@ -399,6 +487,11 @@ impl LanService {
         socket
             .set_nonblocking(true)
             .map_err(|error| format!("Could not configure LAN discovery: {error}"))?;
+
+        if let Ok(mut state) = self.inner.network_state.lock() {
+            state.tcp_listening = true;
+            state.udp_bound = true;
+        }
 
         let tcp_service = self.clone();
         thread::Builder::new()
@@ -506,6 +599,48 @@ impl LanService {
         let mut files: Vec<FileTransfer> = data.files.into_iter().map(|file| file.transfer).collect();
         files.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then_with(|| a.id.cmp(&b.id)));
 
+        let diagnostics = {
+            let state = self.inner.network_state.lock().ok();
+            let peer_diagnostics = peers
+                .values()
+                .map(|peer| PeerDiagnostics {
+                    device_id: peer.device_id.clone(),
+                    name: peer.device_name.clone(),
+                    address: peer.address.to_string(),
+                    last_seen_seconds_ago: peer.last_seen.elapsed().as_secs(),
+                    groups: peer.groups.len(),
+                })
+                .collect();
+            NetworkDiagnostics {
+                tcp_listening: state.as_ref().is_some_and(|state| state.tcp_listening),
+                udp_bound: state.as_ref().is_some_and(|state| state.udp_bound),
+                last_beacon_sent: state.as_ref().and_then(|state| state.last_beacon_sent),
+                last_beacon_received: state.as_ref().and_then(|state| state.last_beacon_received),
+                last_error: state.as_ref().and_then(|state| state.last_error.clone()),
+                error_count: state.as_ref().map(|state| state.error_count).unwrap_or(0),
+                peers: peer_diagnostics,
+            }
+        };
+        let transfers = self
+            .inner
+            .transfers
+            .lock()
+            .ok()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|(id, item)| TransferProgress {
+                        id: id.clone(),
+                        name: item.name.clone(),
+                        direction: item.direction.clone(),
+                        transferred: item.transferred,
+                        total: item.total,
+                        status: item.status.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
         Ok(Snapshot {
             device_id: data.device_id,
             profile: data.profile,
@@ -516,6 +651,8 @@ impl LanService {
             pending_join_requests,
             online_members,
             online_peers: peers.len(),
+            diagnostics,
+            transfers,
         })
     }
 
@@ -637,6 +774,110 @@ impl LanService {
             return Err("Could not sync with that host. Make sure C-LAN is open there on the same network.".into());
         }
         Ok(format!("Connected. Synced {ok} group(s)."))
+    }
+
+    pub fn join_group_by_ip(&self, host: String, code: String) -> Result<String, String> {
+        let host = host.trim();
+        if host.is_empty() {
+            return Err("Enter the host's IP address.".into());
+        }
+        let address: SocketAddr = if host.contains(':') {
+            host.parse()
+                .map_err(|_| "Enter a valid IP address or IP:port.".to_string())?
+        } else {
+            format!("{host}:{TCP_PORT}")
+                .parse()
+                .map_err(|_| "Enter a valid IP address.".to_string())?
+        };
+        let code = normalize_code(&code)?;
+        let (profile, device_id) = {
+            let data = self.lock_data()?;
+            let profile = data
+                .profile
+                .clone()
+                .ok_or_else(|| "Set a device name before joining.".to_string())?;
+            (profile, data.device_id.clone())
+        };
+        let request_id = Uuid::new_v4().to_string();
+        let secret = random_secret();
+        let public_key = PublicKey::from(&secret);
+        let request = JoinByCodePacket {
+            request_id: request_id.clone(),
+            code_fingerprint: code_fingerprint(&code),
+            device_id,
+            device_name: profile.name,
+            public_key: encode_hex(public_key.as_bytes()),
+        };
+        let service = self.clone();
+        thread::Builder::new()
+            .name("clan-join-by-ip".into())
+            .spawn(move || {
+                let result = service.complete_join_by_ip(address, &request, &secret, &code);
+                let message = result
+                    .err()
+                    .unwrap_or_else(|| "Joined the group by IP.".into());
+                service.emit_join_result(message);
+            })
+            .map_err(|error| format!("Could not start the join request: {error}"))?;
+        Ok(request_id)
+    }
+
+    fn complete_join_by_ip(
+        &self,
+        address: SocketAddr,
+        request: &JoinByCodePacket,
+        secret: &StaticSecret,
+        code: &str,
+    ) -> Result<(), String> {
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))
+            .map_err(|error| format!("Could not reach the group host: {error}"))?;
+        stream
+            .set_read_timeout(Some(JOIN_REQUEST_TIMEOUT))
+            .map_err(|error| format!("Could not wait for host approval: {error}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .map_err(|error| format!("Could not send the join request: {error}"))?;
+        write_packet(&mut stream, NetworkPacket::JoinByCode(request.clone()))?;
+        let packet = read_packet(&mut stream)?;
+        let NetworkPacket::JoinDecision(decision) = packet else {
+            return Err("The host returned an invalid join response.".into());
+        };
+        let response = decrypt_join_decision(&decision, &request.request_id, secret)?;
+        if !response.approved {
+            return Err("The host declined your request to join.".into());
+        }
+        let group = response
+            .group
+            .ok_or_else(|| "The host response did not include group access.".to_string())?;
+        let code = normalize_code(code)?;
+        if code_fingerprint(&code) != request.code_fingerprint {
+            return Err("The invite code changed during the join request.".into());
+        }
+        let group = Group { code, ..group };
+        validate_group_owner_proof(&group)?;
+        let mut data = self.lock_data()?;
+        if let Some(existing) = data.groups.iter().find(|item| item.id == group.id) {
+            if existing.code != group.code {
+                return Err("The approved group conflicts with one already on this device.".into());
+            }
+        } else {
+            data.groups.push(group.clone());
+            self.persist_locked(&data)?;
+        }
+        drop(data);
+        let peer = Peer {
+            device_id: format!("ip-{address}"),
+            device_name: address.to_string(),
+            address,
+            groups: Vec::new(),
+            last_seen: Instant::now(),
+        };
+        if let Err(error) = self.request_sync(&peer, &group, WirePayload::Join) {
+            eprintln!("C-LAN joined by IP but initial sync failed: {error}");
+        }
+        self.emit_update();
+        self.broadcast_beacon();
+        Ok(())
     }
 
     pub fn request_group_join(&self, group_id: String) -> Result<String, String> {
@@ -900,6 +1141,7 @@ impl LanService {
             body: body.to_string(),
             sent_at: now_millis(),
             saved: false,
+            delivered_to: Vec::new(),
         };
         data.messages.push(message.clone());
         self.persist_locked(&data)?;
@@ -928,6 +1170,7 @@ impl LanService {
             body: body.to_string(),
             sent_at: now_millis(),
             saved: false,
+            delivered_to: Vec::new(),
         };
         data.messages.push(message.clone());
         self.persist_locked(&data)?;
@@ -993,6 +1236,7 @@ impl LanService {
             image_path,
             pinned: false,
             created_at: now_millis(),
+            group_id: None,
         };
         let mut data = self.lock_data()?;
         data.clipboard_entries.push(entry.clone());
@@ -1093,6 +1337,122 @@ impl LanService {
         for path in paths {
             let _ = fs::remove_file(path);
         }
+        Ok(())
+    }
+
+    pub fn share_clipboard_entry(&self, entry_id: String, group_id: String) -> Result<(), String> {
+        let group = self.group(&group_id)?;
+        let mut entry = {
+            let data = self.lock_data()?;
+            data.clipboard_entries
+                .iter()
+                .find(|item| item.id == entry_id)
+                .cloned()
+                .ok_or_else(|| "That clipboard item is no longer available.".to_string())?
+        };
+        entry.group_id = Some(group_id);
+        self.broadcast_payload(&group, WirePayload::ClipboardShare { entry });
+        Ok(())
+    }
+
+    fn store_shared_clipboard(&self, entry: ClipboardEntry) -> Result<(), String> {
+        if Uuid::parse_str(&entry.id).is_err()
+            || entry.kind.is_empty()
+            || entry.kind.len() > 32
+            || entry.created_at == 0
+        {
+            return Err("The received clipboard item was invalid.".into());
+        }
+        let group_id = entry
+            .group_id
+            .clone()
+            .ok_or_else(|| "The received clipboard item has no group.".to_string())?;
+        self.group(&group_id)?;
+        let mut data = self.lock_data()?;
+        if data.clipboard_entries.iter().any(|item| item.id == entry.id) {
+            return Ok(());
+        }
+        data.clipboard_entries.push(entry);
+        if data.clipboard_entries.len() > 200 {
+            data.clipboard_entries
+                .sort_by_key(|item| (item.pinned, item.created_at));
+            let excess = data.clipboard_entries.len() - 200;
+            let removed: Vec<ClipboardEntry> = data.clipboard_entries.drain(..excess).collect();
+            for item in removed {
+                if let Some(path) = item.image_path {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        self.persist_locked(&data)?;
+        drop(data);
+        self.emit_update();
+        Ok(())
+    }
+
+    pub fn retry_transfer(&self, file_id: String) -> Result<(), String> {
+        let (group, offer, address) = {
+            let data = self.lock_data()?;
+            let stored = data
+                .files
+                .iter()
+                .find(|file| file.transfer.id == file_id)
+                .ok_or_else(|| "That transfer is no longer available.".to_string())?;
+            if stored.transfer.downloaded {
+                return Err("That file is already downloaded.".into());
+            }
+            let group = data
+                .groups
+                .iter()
+                .find(|item| item.id == stored.transfer.group_id)
+                .cloned()
+                .ok_or_else(|| "That group is no longer available.".to_string())?;
+            let offer = FileOffer {
+                id: stored.transfer.id.clone(),
+                group_id: stored.transfer.group_id.clone(),
+                name: stored.transfer.name.clone(),
+                relative_path: stored.transfer.relative_path.clone(),
+                size: stored.transfer.size,
+                sha256: stored.transfer.sha256.clone(),
+                sender_id: stored.transfer.sender_id.clone(),
+                sent_at: stored.transfer.sent_at,
+            };
+            let peers = self
+                .inner
+                .peers
+                .read()
+                .map_err(|_| "LAN peer list is unavailable.".to_string())?;
+            let peer = peers
+                .values()
+                .find(|peer| {
+                    peer.groups.iter().any(|item| item.id == group.id)
+                        && peer.device_id == stored.transfer.sender_id
+                })
+                .or_else(|| {
+                    peers
+                        .values()
+                        .find(|peer| peer.groups.iter().any(|item| item.id == group.id))
+                })
+                .cloned()
+                .ok_or_else(|| "The sender is not online right now.".to_string())?;
+            (group, offer, peer.address)
+        };
+        if let Ok(mut downloading) = self.inner.downloading.lock() {
+            downloading.remove(&file_id);
+        }
+        let relative = safe_relative_path(&offer.relative_path).unwrap_or_default();
+        let partial = self
+            .inner
+            .data_dir
+            .join("received")
+            .join(&group.id)
+            .join(&file_id)
+            .join(relative)
+            .with_extension("clan-part");
+        let from_index = fs::metadata(&partial)
+            .map(|meta| (meta.len() / FILE_CHUNK_SIZE as u64) as u32)
+            .unwrap_or(0);
+        self.queue_download(address, &group, offer, from_index);
         Ok(())
     }
 
@@ -1274,7 +1634,7 @@ impl LanService {
                 return;
             }
         };
-        let beacon = Beacon {
+        let mut beacon = Beacon {
             device_id: data.device_id,
             device_name: data
                 .profile
@@ -1301,8 +1661,58 @@ impl LanService {
                 .cloned()
                 .collect(),
         };
-        if let Ok(bytes) = serde_json::to_vec(&beacon) {
-            let _ = socket.send_to(&bytes, (Ipv4Addr::BROADCAST, UDP_PORT));
+        // Rotate deletion notices so every tombstone is advertised over
+        // successive beacons, then trim to a single MTU-sized datagram.
+        let cursor = self
+            .inner
+            .beacon_cursor
+            .lock()
+            .map(|mut cursor| {
+                let current = *cursor;
+                *cursor = current.wrapping_add(1);
+                current
+            })
+            .unwrap_or(0);
+        if !beacon.deleted_groups.is_empty() {
+            let start = cursor % beacon.deleted_groups.len();
+            beacon.deleted_groups.rotate_left(start);
+        }
+        if !beacon.groups.is_empty() {
+            let start = cursor % beacon.groups.len();
+            beacon.groups.rotate_left(start);
+        }
+        let bytes = loop {
+            match serde_json::to_vec(&beacon) {
+                Ok(bytes) if bytes.len() <= MAX_BEACON_BYTES => break bytes,
+                Ok(_) => {
+                    if beacon.deleted_groups.pop().is_none() && beacon.groups.pop().is_none() {
+                        break serde_json::to_vec(&beacon).unwrap_or_default();
+                    }
+                }
+                Err(error) => {
+                    eprintln!("C-LAN could not encode a discovery beacon: {error}");
+                    return;
+                }
+            }
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        match socket.send_to(&bytes, (Ipv4Addr::BROADCAST, UDP_PORT)) {
+            Ok(_) => {
+                if let Ok(mut state) = self.inner.network_state.lock() {
+                    state.last_beacon_sent = Some(now_millis());
+                    state.last_error = None;
+                }
+            }
+            Err(error) => {
+                let message = format!("C-LAN could not broadcast a beacon: {error}");
+                eprintln!("{message}");
+                if let Ok(mut state) = self.inner.network_state.lock() {
+                    state.last_error = Some(message);
+                    state.error_count = state.error_count.saturating_add(1);
+                }
+            }
         }
     }
 
@@ -1320,6 +1730,9 @@ impl LanService {
         };
         if beacon.device_id == local_id {
             return;
+        }
+        if let Ok(mut state) = self.inner.network_state.lock() {
+            state.last_beacon_received = Some(now_millis());
         }
         beacon.deleted_groups.truncate(MAX_GROUP_TOMBSTONES);
         for tombstone in &beacon.deleted_groups {
@@ -1657,6 +2070,26 @@ impl LanService {
                 }
                 return;
             }
+            NetworkPacket::JoinByCode(request) => {
+                let group = self.lock_data().ok().and_then(|data| {
+                    data.groups
+                        .iter()
+                        .find(|group| code_fingerprint(&group.code) == request.code_fingerprint)
+                        .cloned()
+                });
+                let Some(group) = group else { return };
+                let join_request = JoinRequestPacket {
+                    request_id: request.request_id,
+                    group_id: group.id,
+                    device_id: request.device_id,
+                    device_name: request.device_name,
+                    public_key: request.public_key,
+                };
+                if let Err(error) = self.register_join_request(stream, join_request) {
+                    eprintln!("C-LAN rejected a join-by-IP request from {source}: {error}");
+                }
+                return;
+            }
             NetworkPacket::JoinDecision(_) => return,
         };
         let group = match self.group(&frame.group_id) {
@@ -1686,8 +2119,29 @@ impl LanService {
             }
             WirePayload::Chat(message) => {
                 if valid_remote_message(&message, &group.id) {
+                    let message_id = message.id.clone();
                     if let Err(error) = self.store_message(message) {
                         eprintln!("{error}");
+                    } else {
+                        let device_id = self
+                            .lock_data()
+                            .ok()
+                            .map(|data| data.device_id.clone())
+                            .unwrap_or_default();
+                        let ack_peer = Peer {
+                            device_id: format!("ack-{source}"),
+                            device_name: "ack".into(),
+                            address: source,
+                            groups: Vec::new(),
+                            last_seen: Instant::now(),
+                        };
+                        let ack = WirePayload::DeliveryAck {
+                            message_id,
+                            device_id,
+                        };
+                        if let Err(error) = self.send_payload(&ack_peer, &group, ack) {
+                            eprintln!("C-LAN could not send a delivery receipt: {error}");
+                        }
                     }
                 }
             }
@@ -1696,12 +2150,15 @@ impl LanService {
                     if let Err(error) = self.store_offer(offer.clone()) {
                         eprintln!("{error}");
                     } else {
-                        self.queue_download(source, &group, offer);
+                        self.queue_download(source, &group, offer, 0);
                     }
                 }
             }
-            WirePayload::FetchFile { file_id } => {
-                if let Err(error) = self.serve_file(&mut stream, &group, &file_id) {
+            WirePayload::FetchFile {
+                file_id,
+                from_index,
+            } => {
+                if let Err(error) = self.serve_file(&mut stream, &group, &file_id, from_index) {
                     eprintln!("{error}");
                 }
             }
@@ -1714,7 +2171,38 @@ impl LanService {
                     eprintln!("C-LAN could not save synchronized data: {error}");
                 }
             }
+            WirePayload::ClipboardShare { entry } => {
+                if entry.group_id.as_deref() == Some(group.id.as_str()) {
+                    if let Err(error) = self.store_shared_clipboard(entry) {
+                        eprintln!("C-LAN could not store a shared clipboard item: {error}");
+                    }
+                }
+            }
+            WirePayload::DeliveryAck {
+                message_id,
+                device_id,
+            } => {
+                self.record_delivery(&message_id, &device_id);
+            }
             WirePayload::FileChunk { .. } | WirePayload::FileEnd { .. } => {}
+        }
+    }
+
+    fn record_delivery(&self, message_id: &str, device_id: &str) {
+        let mut changed = false;
+        if let Ok(mut data) = self.lock_data() {
+            if let Some(message) = data.messages.iter_mut().find(|item| item.id == message_id) {
+                if !message.delivered_to.iter().any(|id| id == device_id) {
+                    message.delivered_to.push(device_id.to_string());
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.persist_locked(&data);
+            }
+        }
+        if changed {
+            self.emit_update();
         }
     }
 
@@ -1845,7 +2333,7 @@ impl LanService {
             self.emit_update();
         }
         for offer in added_files {
-            self.queue_download(source, group, offer);
+            self.queue_download(source, group, offer, 0);
         }
         Ok(())
     }
@@ -1877,7 +2365,7 @@ impl LanService {
         Ok(())
     }
 
-    fn queue_download(&self, source: SocketAddr, group: &Group, offer: FileOffer) {
+    fn queue_download(&self, source: SocketAddr, group: &Group, offer: FileOffer, from_index: u32) {
         match self.lock_data() {
             Ok(data) => {
                 if data
@@ -1903,6 +2391,31 @@ impl LanService {
         if !inserted {
             return;
         }
+        if let Ok(mut transfers) = self.inner.transfers.lock() {
+            transfers.insert(
+                offer.id.clone(),
+                TransferProgressState {
+                    name: offer.name.clone(),
+                    direction: "download".into(),
+                    transferred: 0,
+                    total: offer.size,
+                    status: "active".into(),
+                    cancelled: false,
+                },
+            );
+            let excess = transfers.len().saturating_sub(100);
+            if excess > 0 {
+                let stale: Vec<String> = transfers
+                    .iter()
+                    .filter(|(_, item)| item.status != "active")
+                    .take(excess)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in stale {
+                    transfers.remove(&id);
+                }
+            }
+        }
         let service = self.clone();
         let group = group.clone();
         let download_id = offer.id.clone();
@@ -1910,7 +2423,7 @@ impl LanService {
         let spawn_result = thread::Builder::new()
             .name("clan-file-download".into())
             .spawn(move || {
-                if let Err(error) = service.download_file(source, &group, &offer) {
+                if let Err(error) = service.download_file(source, &group, &offer, from_index) {
                     eprintln!("C-LAN file transfer failed: {error}");
                 }
                 match service.inner.downloading.lock() {
@@ -1928,7 +2441,13 @@ impl LanService {
         }
     }
 
-    fn download_file(&self, peer: SocketAddr, group: &Group, offer: &FileOffer) -> Result<(), String> {
+    fn download_file(
+        &self,
+        peer: SocketAddr,
+        group: &Group,
+        offer: &FileOffer,
+        from_index: u32,
+    ) -> Result<(), String> {
         let destination_root = self
             .inner
             .data_dir
@@ -1958,14 +2477,26 @@ impl LanService {
             group,
             WirePayload::FetchFile {
                 file_id: offer.id.clone(),
+                from_index,
             },
         )?;
 
+        let mut received_size = if from_index > 0 {
+            fs::metadata(&temporary).map(|meta| meta.len()).unwrap_or(0)
+        } else {
+            0
+        };
         let receive_result = (|| {
-            let mut output = File::create(&temporary)
-                .map_err(|error| format!("Could not create the received file: {error}"))?;
-            let mut expected_index = 0u32;
-            let mut received_size = 0u64;
+            let mut output = if from_index > 0 {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&temporary)
+                    .map_err(|error| format!("Could not resume the received file: {error}"))?
+            } else {
+                File::create(&temporary)
+                    .map_err(|error| format!("Could not create the received file: {error}"))?
+            };
+            let mut expected_index = from_index;
             loop {
                 let packet = read_packet(&mut stream)?;
                 let NetworkPacket::Encrypted(frame) = packet else {
@@ -1987,6 +2518,22 @@ impl LanService {
                             .write_all(&bytes)
                             .map_err(|error| format!("Could not write the received file: {error}"))?;
                         expected_index = expected_index.saturating_add(1);
+                        let snapshot = {
+                            let mut transfers = self
+                                .inner
+                                .transfers
+                                .lock()
+                                .map_err(|_| "Transfer list is unavailable.".to_string())?;
+                            let item = transfers
+                                .get_mut(&offer.id)
+                                .ok_or_else(|| "Transfer was not tracked.".to_string())?;
+                            if item.cancelled {
+                                return Err("Transfer cancelled.".into());
+                            }
+                            item.transferred = received_size;
+                            item.clone()
+                        };
+                        self.emit_transfer(&offer.id, &snapshot);
                     }
                     WirePayload::FileEnd { file_id } if file_id == offer.id => {
                         if received_size != offer.size {
@@ -2003,7 +2550,18 @@ impl LanService {
             Ok::<(), String>(())
         })();
         if let Err(error) = receive_result {
-            let _ = fs::remove_file(&temporary);
+            let snapshot = self
+                .inner
+                .transfers
+                .lock()
+                .ok()
+                .and_then(|mut transfers| transfers.get_mut(&offer.id).map(|item| {
+                    item.status = "failed".into();
+                    item.clone()
+                }));
+            if let Some(snapshot) = snapshot {
+                self.emit_transfer(&offer.id, &snapshot);
+            }
             return Err(error);
         }
 
@@ -2047,11 +2605,32 @@ impl LanService {
         }
         self.persist_locked(&data)?;
         drop(data);
+        let snapshot = self
+            .inner
+            .transfers
+            .lock()
+            .ok()
+            .and_then(|mut transfers| {
+                transfers.get_mut(&offer.id).map(|item| {
+                    item.status = "done".into();
+                    item.transferred = item.total;
+                    item.clone()
+                })
+            });
+        if let Some(snapshot) = snapshot {
+            self.emit_transfer(&offer.id, &snapshot);
+        }
         self.emit_update();
         Ok(())
     }
 
-    fn serve_file(&self, stream: &mut TcpStream, group: &Group, file_id: &str) -> Result<(), String> {
+    fn serve_file(
+        &self,
+        stream: &mut TcpStream,
+        group: &Group,
+        file_id: &str,
+        from_index: u32,
+    ) -> Result<(), String> {
         let source = {
             let data = self.lock_data()?;
             data.files
@@ -2060,9 +2639,36 @@ impl LanService {
                 .and_then(|file| file.source_path.clone())
                 .ok_or_else(|| "That file is no longer available from this device.".to_string())?
         };
+        let (name, size) = {
+            let data = self.lock_data()?;
+            data.files
+                .iter()
+                .find(|file| file.transfer.id == file_id)
+                .map(|file| (file.transfer.name.clone(), file.transfer.size))
+                .unwrap_or_else(|| ("file".to_string(), 0))
+        };
+        if let Ok(mut transfers) = self.inner.transfers.lock() {
+            transfers.insert(
+                file_id.to_string(),
+                TransferProgressState {
+                    name: name.clone(),
+                    direction: "upload".into(),
+                    transferred: 0,
+                    total: size,
+                    status: "active".into(),
+                    cancelled: false,
+                },
+            );
+        }
         let mut file =
             File::open(&source).map_err(|error| format!("Could not open the shared file: {error}"))?;
-        let mut index = 0u32;
+        if from_index > 0 {
+            file.seek(SeekFrom::Start(
+                (from_index as u64) * (FILE_CHUNK_SIZE as u64),
+            ))
+            .map_err(|error| format!("Could not resume the shared file: {error}"))?;
+        }
+        let mut index = from_index;
         let mut buffer = vec![0u8; FILE_CHUNK_SIZE];
         loop {
             let read = file
@@ -2081,6 +2687,35 @@ impl LanService {
                 },
             )?;
             index = index.saturating_add(1);
+            let snapshot = self
+                .inner
+                .transfers
+                .lock()
+                .ok()
+                .and_then(|mut transfers| {
+                    transfers.get_mut(file_id).map(|item| {
+                        item.transferred = item.transferred.saturating_add(read as u64);
+                        item.clone()
+                    })
+                });
+            if let Some(snapshot) = snapshot {
+                self.emit_transfer(file_id, &snapshot);
+            }
+        }
+        let snapshot = self
+            .inner
+            .transfers
+            .lock()
+            .ok()
+            .and_then(|mut transfers| {
+                transfers.get_mut(file_id).map(|item| {
+                    item.status = "done".into();
+                    item.transferred = item.total;
+                    item.clone()
+                })
+            });
+        if let Some(snapshot) = snapshot {
+            self.emit_transfer(file_id, &snapshot);
         }
         write_payload(
             stream,
@@ -2178,6 +2813,37 @@ impl LanService {
 
     fn emit_join_result(&self, message: String) {
         let _ = self.inner.app.emit("clan_join_result", message);
+    }
+
+    fn emit_transfer(&self, id: &str, item: &TransferProgressState) {
+        let payload = TransferProgress {
+            id: id.to_string(),
+            name: item.name.clone(),
+            direction: item.direction.clone(),
+            transferred: item.transferred,
+            total: item.total,
+            status: item.status.clone(),
+        };
+        let _ = self.inner.app.emit("clan_transfer", payload);
+    }
+
+    pub fn cancel_transfer(&self, id: String) -> Result<(), String> {
+        let snapshot = {
+            let mut transfers = self
+                .inner
+                .transfers
+                .lock()
+                .map_err(|_| "Transfer list is unavailable.".to_string())?;
+            let item = transfers
+                .get_mut(&id)
+                .ok_or_else(|| "That transfer is no longer active.".to_string())?;
+            item.cancelled = true;
+            item.status = "cancelled".into();
+            item.clone()
+        };
+        self.emit_transfer(&id, &snapshot);
+        self.emit_update();
+        Ok(())
     }
 }
 

@@ -46,6 +46,15 @@ fn request_group_join(service: State<'_, LanService>, group_id: String) -> Resul
 }
 
 #[tauri::command]
+fn join_group_by_ip(
+    service: State<'_, LanService>,
+    host: String,
+    code: String,
+) -> Result<String, String> {
+    service.join_group_by_ip(host, code)
+}
+
+#[tauri::command]
 fn approve_join_request(service: State<'_, LanService>, request_id: String) -> Result<(), String> {
     service.approve_join_request(request_id)
 }
@@ -82,6 +91,25 @@ fn delete_message(service: State<'_, LanService>, message_id: String) -> Result<
 #[tauri::command]
 fn connect_manual_peer(service: State<'_, LanService>, host: String) -> Result<String, String> {
     service.connect_manual_peer(host)
+}
+
+#[tauri::command]
+fn cancel_transfer(service: State<'_, LanService>, id: String) -> Result<(), String> {
+    service.cancel_transfer(id)
+}
+
+#[tauri::command]
+fn retry_transfer(service: State<'_, LanService>, file_id: String) -> Result<(), String> {
+    service.retry_transfer(file_id)
+}
+
+#[tauri::command]
+fn share_clipboard_entry(
+    service: State<'_, LanService>,
+    entry_id: String,
+    group_id: String,
+) -> Result<(), String> {
+    service.share_clipboard_entry(entry_id, group_id)
 }
 
 #[tauri::command]
@@ -181,6 +209,7 @@ pub fn run() {
             delete_group,
             join_group,
             request_group_join,
+            join_group_by_ip,
             approve_join_request,
             reject_join_request,
             send_message,
@@ -188,6 +217,9 @@ pub fn run() {
             toggle_message_saved,
             delete_message,
             connect_manual_peer,
+            cancel_transfer,
+            retry_transfer,
+            share_clipboard_entry,
             share_files,
             get_file_preview,
             export_file,

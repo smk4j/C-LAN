@@ -29,6 +29,7 @@ type Message = {
   body: string;
   sentAt: number;
   saved?: boolean;
+  deliveredTo?: string[];
 };
 
 type FileTransfer = {
@@ -63,6 +64,33 @@ type NearbyGroup = {
   hosts: string[];
 };
 
+type PeerDiagnostics = {
+  deviceId: string;
+  name: string;
+  address: string;
+  lastSeenSecondsAgo: number;
+  groups: number;
+};
+
+type NetworkDiagnostics = {
+  tcpListening: boolean;
+  udpBound: boolean;
+  lastBeaconSent: number | null;
+  lastBeaconReceived: number | null;
+  lastError: string | null;
+  errorCount: number;
+  peers: PeerDiagnostics[];
+};
+
+type TransferProgress = {
+  id: string;
+  name: string;
+  direction: string;
+  transferred: number;
+  total: number;
+  status: string;
+};
+
 type PendingJoinRequest = {
   requestId: string;
   groupId: string;
@@ -85,6 +113,7 @@ type ClipboardEntry = {
   imagePath?: string | null;
   pinned?: boolean;
   createdAt: number;
+  groupId?: string | null;
 };
 
 type Snapshot = {
@@ -97,6 +126,8 @@ type Snapshot = {
   pendingJoinRequests: PendingJoinRequest[];
   onlineMembers: OnlineMember[];
   onlinePeers: number;
+  diagnostics: NetworkDiagnostics;
+  transfers: TransferProgress[];
 };
 
 type AppState = {
@@ -108,6 +139,8 @@ type AppState = {
   pendingJoinRequests: PendingJoinRequest[];
   onlineMembers: OnlineMember[];
   onlinePeers: number;
+  diagnostics: NetworkDiagnostics;
+  transfers: TransferProgress[];
   deviceId: string;
   activeRoomId: string | null;
 };
@@ -153,6 +186,16 @@ let state: AppState = {
   pendingJoinRequests: [],
   onlineMembers: [],
   onlinePeers: 0,
+  diagnostics: {
+    tcpListening: false,
+    udpBound: false,
+    lastBeaconSent: null,
+    lastBeaconReceived: null,
+    lastError: null,
+    errorCount: 0,
+    peers: [],
+  },
+  transfers: [],
   deviceId: "",
   activeRoomId: null,
 };
@@ -171,8 +214,20 @@ let modal:
   | "invite-qr"
   | "join-request-qr"
   | "connect-ip"
+  | "join-by-ip"
+  | "network"
+  | "onboarding"
+  | "share-clipboard"
   | "preview"
   | null = null;
+
+try {
+  if (localStorage.getItem("clan.onboarded.v1") !== "true") {
+    modal = "onboarding";
+  }
+} catch {
+  // Storage may be unavailable; onboarding can be opened from the sidebar.
+}
 let personalView: "messages" | "clipboard" | "saved" = "messages";
 let inviteQrCode = "";
 let inviteQrDataUrl = "";
@@ -197,6 +252,7 @@ let deleteGroupId: string | null = null;
 let clipboardEntries: ClipboardEntry[] = [];
 const clipboardImageCache = new Map<string, string>();
 let clipboardVisibleCount = 40;
+let clipboardShareId: string | null = null;
 let clipboardQuery = "";
 const olderMessagesLoadedExhausted = new Set<string>();
 
@@ -209,6 +265,8 @@ function applySnapshot(snapshot: Snapshot): void {
   state.pendingJoinRequests = snapshot.pendingJoinRequests;
   state.onlineMembers = snapshot.onlineMembers;
   state.onlinePeers = snapshot.onlinePeers;
+  state.diagnostics = snapshot.diagnostics;
+  state.transfers = snapshot.transfers;
   state.deviceId = snapshot.deviceId;
   if (
     (modal === "group-settings" && !state.rooms.some((room) => room.id === groupSettingsGroupId)) ||
@@ -771,7 +829,7 @@ function sidebar(): string {
         <span class="brand-wordmark"><span class="brand-wordmark-c">C</span><span class="brand-wordmark-hyphen">-</span><span class="brand-wordmark-lan">LAN</span></span>
         <button class="icon-button sidebar-toggle" data-action="toggle-sidebar" aria-label="${toggleLabel}" aria-controls="main-sidebar" aria-expanded="${!sidebarCollapsed}" title="${toggleLabel}">${icon(sidebarCollapsed ? "chevron" : "collapse-panel", sidebarCollapsed ? 18 : 16)}</button>
       </div>
-      <div class="network-pill"><span class="status-dot"></span><span>${state.onlinePeers} ${state.onlinePeers === 1 ? "PEER" : "PEERS"} ONLINE</span></div>
+      <button class="network-pill" data-action="open-network" aria-label="Open network diagnostics" title="Network diagnostics"><span class="status-dot"></span><span>${state.onlinePeers} ${state.onlinePeers === 1 ? "PEER" : "PEERS"} ONLINE</span></button>
       <div class="sidebar-menu-heading">Menu</div>
       <nav class="navigation" aria-label="Main navigation">
         <button class="nav-link ${state.activeRoomId === null && personalView === "messages" ? "is-active" : ""}" data-action="open-home" aria-label="My messages" title="My messages">
@@ -891,12 +949,22 @@ function clipboardEntryRowMarkup(entry: ClipboardEntry): string {
         ? `<img class="clipboard-image" src="${escapeHtml(entry.image)}" alt="Clipboard image" loading="lazy" decoding="async" />`
         : `<p class="muted-note">Loading image preview...</p>`)
     : `<p>${escapeHtml(preview)}</p>`;
-  const localNote = entry.kind === "image" ? "Image copied to this device" : "Copied to this device";
+  const groupName = entry.groupId
+    ? (state.rooms.find((room) => room.id === entry.groupId)?.name ?? "a group")
+    : "";
+  const localNote = entry.groupId
+    ? `Shared in ${groupName}`
+    : entry.kind === "image"
+      ? "Image copied to this device"
+      : "Copied to this device";
   const pinButton = `<button class="icon-button small" data-action="toggle-clipboard-pin" data-entry-id="${escapeHtml(entry.id)}" aria-label="${entry.pinned ? "Unpin" : "Pin"} clipboard item" title="${entry.pinned ? "Unpin" : "Pin"}">${icon("check", 14)}</button>`;
   const copyButton =
     (entry.kind === "text" && entry.text) || (entry.kind === "image" && (entry.image || entry.imagePath))
       ? `<button class="icon-button small" data-action="copy-clipboard-entry" data-entry-id="${escapeHtml(entry.id)}" aria-label="Copy clipboard item again" title="Copy again">${icon("copy", 14)}</button>`
       : "";
+  const shareButton = state.rooms.length
+    ? `<button class="icon-button small" data-action="share-clipboard-open" data-entry-id="${escapeHtml(entry.id)}" aria-label="Share clipboard item to a group" title="Send to group">${icon("users", 14)}</button>`
+    : "";
   const removeButton = `<button class="icon-button small" data-action="remove-clipboard-entry" data-entry-id="${escapeHtml(entry.id)}" aria-label="Remove clipboard item" title="Remove">${icon("close", 14)}</button>`;
   return `
             <article class="clipboard-row ${entry.pinned ? "is-pinned" : ""}" data-item-id="${escapeHtml(entry.id)}">
@@ -905,6 +973,7 @@ function clipboardEntryRowMarkup(entry: ClipboardEntry): string {
               <div class="clipboard-row-actions">
                 ${pinButton}
                 ${copyButton}
+                ${shareButton}
                 ${removeButton}
               </div>
             </article>`;
@@ -957,7 +1026,7 @@ function messageList(messages: Message[], selfChat = false): string {
           (message) => `
             <article class="message-row" data-item-id="${escapeHtml(message.id)}">
               <div class="message-avatar">${escapeHtml(initials(message.senderName) || "D")}</div>
-              <div class="message-content"><div class="message-meta"><strong>${escapeHtml(message.senderName)}</strong><time>${new Date(message.sentAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><button class="icon-button small" data-action="toggle-saved-message" data-message-id="${escapeHtml(message.id)}" aria-label="${message.saved ? "Unsave message" : "Save message"}" title="${message.saved ? "Unsave" : "Save"}">${message.saved ? "★" : "☆"}</button><button class="icon-button small message-copy-button" data-action="copy-message" data-message-id="${escapeHtml(message.id)}" aria-label="Copy message" title="Copy message">${icon("copy", 13)}</button></div><p>${escapeHtml(message.body)}</p><span class="message-local">${selfChat ? "Saved on this device" : "LAN group message"}</span></div>
+              <div class="message-content"><div class="message-meta"><strong>${escapeHtml(message.senderName)}</strong><time>${new Date(message.sentAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time><button class="icon-button small" data-action="toggle-saved-message" data-message-id="${escapeHtml(message.id)}" aria-label="${message.saved ? "Unsave message" : "Save message"}" title="${message.saved ? "Unsave" : "Save"}">${message.saved ? "★" : "☆"}</button><button class="icon-button small message-copy-button" data-action="copy-message" data-message-id="${escapeHtml(message.id)}" aria-label="Copy message" title="Copy message">${icon("copy", 13)}</button></div><p>${escapeHtml(message.body)}</p><span class="message-local">${selfChat ? "Saved on this device" : message.deliveredTo && message.deliveredTo.length ? `Delivered to ${message.deliveredTo.length} peer${message.deliveredTo.length === 1 ? "" : "s"}` : "Sent · waiting for delivery"}</span></div>
             </article>
           `,
         )
@@ -1013,14 +1082,22 @@ function conversationList(messages: Message[], files: FileTransfer[], groupId = 
             ? ""
             : `<div class="message-avatar">${escapeHtml(initials(senderName) || "D")}</div>`;
           const canPreview = !isMessage && /\.(png|jpg|jpeg|gif|webp|pdf)$/i.test(item.file.name);
+          const progress = !isMessage
+            ? state.transfers.find((transfer) => transfer.id === item.file.id)
+            : undefined;
+          const progressPercent = progress
+            ? Math.min(100, Math.round((progress.transferred / Math.max(progress.total, 1)) * 100))
+            : 0;
           const content = isMessage
             ? `<p>${escapeHtml(item.message.body)}</p>`
             : `<div class="chat-file-attachment">
                 <span class="chat-file-icon">${icon("paperclip", 17)}</span>
                 <div class="chat-file-details">
                   <strong title="${escapeHtml(item.file.relativePath)}">${escapeHtml(item.file.relativePath)}</strong>
-                  <span>${formatBytes(item.file.size)} · ${item.file.downloaded ? "On this device" : "Waiting to download"}</span>
+                  <span>${formatBytes(item.file.size)} · ${progress && progress.status === "active" ? `${progressPercent}% (${progress.direction})` : item.file.downloaded ? "On this device" : "Waiting to download"}</span>
                 </div>
+                ${progress && progress.status === "active" ? `<div class="transfer-progress"><div class="transfer-progress-bar" style="width:${progressPercent}%"></div></div><button class="icon-button small" type="button" data-action="cancel-transfer" data-transfer-id="${escapeHtml(progress.id)}" aria-label="Cancel transfer" title="Cancel transfer">${icon("close", 14)}</button>` : ""}
+                ${progress && progress.status === "failed" ? `<button class="icon-button small" type="button" data-action="retry-transfer" data-transfer-id="${escapeHtml(progress.id)}" aria-label="Retry transfer" title="Retry transfer">${icon("download", 14)}</button>` : ""}
                 ${item.file.downloaded && canPreview ? `<button class="icon-button small" type="button" data-action="preview-file" data-file-id="${escapeHtml(item.file.id)}" data-file-name="${escapeHtml(item.file.name)}" aria-label="Preview ${escapeHtml(item.file.name)}" title="Preview">${icon("search", 15)}</button>` : ""}
                 ${
                   item.file.downloaded
@@ -1262,6 +1339,7 @@ function dialog(): string {
             <button class="join-method-button" data-action="scan-group-invite">${icon("scan", 19)}<span><strong>Scan group QR</strong><small>Scan the host's invite code</small></span></button>
             <button class="join-method-button" data-action="show-join-request-options">${icon("qr", 19)}<span><strong>Show join-request QR</strong><small>Ask a nearby group host to scan your request</small></span></button>
             <button class="join-method-button" data-action="open-connect-ip">${icon("monitor", 19)}<span><strong>Connect by IP</strong><small>Manually sync with a device on your network</small></span></button>
+            <button class="join-method-button" data-action="open-join-by-ip">${icon("users", 19)}<span><strong>Join by IP</strong><small>Join a group without LAN discovery</small></span></button>
           </div>
         </section>
       </div>
@@ -1304,6 +1382,26 @@ function dialog(): string {
       </div>
     `;
   }
+  if (modal === "join-by-ip") {
+    return `
+      <div class="modal-backdrop" data-action="dismiss-modal">
+        <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <button class="icon-button modal-close" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button>
+          <div class="modal-icon">${icon("users", 22)}</div>
+          <p class="eyebrow">DIRECT JOIN</p>
+          <h2 id="modal-title">Join by IP</h2>
+          <p class="modal-copy">Ask the host for their local IP and the group invite code. The host must approve your request.</p>
+          <form id="join-by-ip-form">
+            <label for="join-ip-host">Host IP address</label>
+            <input id="join-ip-host" name="host" placeholder="e.g. 192.168.1.15" required />
+            <label for="join-ip-code">Invite code</label>
+            <input id="join-ip-code" name="code" placeholder="32 hexadecimal characters" required />
+            <button class="button button-primary button-wide" type="submit">Send join request</button>
+          </form>
+        </section>
+      </div>
+    `;
+  }
   if (modal === "connect-ip") {
     return `
       <div class="modal-backdrop" data-action="dismiss-modal">
@@ -1318,6 +1416,88 @@ function dialog(): string {
             <input id="peer-host" name="host" placeholder="e.g. 192.168.1.20" required />
             <button class="button button-primary button-wide" type="submit">Connect</button>
           </form>
+        </section>
+      </div>
+    `;
+  }
+  if (modal === "share-clipboard") {
+    return `
+      <div class="modal-backdrop" data-action="dismiss-modal">
+        <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <button class="icon-button modal-close" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button>
+          <div class="modal-icon">${icon("users", 22)}</div>
+          <p class="eyebrow">SHARE TO GROUP</p>
+          <h2 id="modal-title">Send clipboard item</h2>
+          <p class="modal-copy">Group members who are online will receive this item in their clipboard.</p>
+          ${
+            state.rooms.length
+              ? `<div class="nearby-pick-list">${state.rooms
+                  .map(
+                    (room) => `<button class="nearby-pick-button" data-action="share-clipboard-send" data-group-id="${escapeHtml(room.id)}"><span><strong>${escapeHtml(room.name)}</strong><small>Send to this group</small></span>${icon("chevron", 16)}</button>`,
+                  )
+                  .join("")}</div>`
+              : `<p class="empty-nearby-note">Create or join a group first.</p>`
+          }
+        </section>
+      </div>
+    `;
+  }
+  if (modal === "network") {
+    const d = state.diagnostics;
+    const ago = (timestamp: number | null): string =>
+      timestamp ? `${Math.max(0, Math.round((Date.now() - timestamp) / 1000))}s ago` : "never";
+    return `
+      <div class="modal-backdrop" data-action="dismiss-modal">
+        <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <button class="icon-button modal-close" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button>
+          <div class="modal-icon">${icon("monitor", 22)}</div>
+          <p class="eyebrow">DIAGNOSTICS</p>
+          <h2 id="modal-title">Network status</h2>
+          <p class="modal-copy">LAN discovery listens on UDP 45872 and TCP 45873 and broadcasts a beacon every 2 seconds.</p>
+          <div class="diagnostics-grid">
+            <div><strong>${d.tcpListening ? "Listening" : "Not listening"}</strong><span>TCP 45873</span></div>
+            <div><strong>${d.udpBound ? "Bound" : "Not bound"}</strong><span>UDP 45872</span></div>
+            <div><strong>${ago(d.lastBeaconSent)}</strong><span>Last beacon sent</span></div>
+            <div><strong>${ago(d.lastBeaconReceived)}</strong><span>Last beacon received</span></div>
+            <div><strong>${d.errorCount}</strong><span>Network errors</span></div>
+            <div><strong>${d.peers.length}</strong><span>Discovered peers</span></div>
+          </div>
+          ${d.lastError ? `<p class="diagnostic-error">${escapeHtml(d.lastError)}</p>` : ""}
+          ${
+            d.peers.length
+              ? `<div class="diagnostic-peers">${d.peers
+                  .map(
+                    (peer) => `<div><strong>${escapeHtml(peer.name)}</strong><span>${escapeHtml(peer.address)} · seen ${peer.lastSeenSecondsAgo}s ago · ${peer.groups} group(s)</span></div>`,
+                  )
+                  .join("")}</div>`
+              : `<p class="empty-nearby-note">No peers discovered yet. Check Local Network permission, firewall, and that devices are on the same Wi-Fi.</p>`
+          }
+          <div class="join-methods">
+            <button class="join-method-button" data-action="open-onboarding">${icon("settings", 19)}<span><strong>Setup help</strong><small>Permissions and firewall checklist</small></span></button>
+          </div>
+        </section>
+      </div>
+    `;
+  }
+  if (modal === "onboarding") {
+    return `
+      <div class="modal-backdrop" data-action="dismiss-modal">
+        <section class="modal onboarding-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <button class="icon-button modal-close" data-action="finish-onboarding" aria-label="Close dialog">${icon("close", 19)}</button>
+          <div class="modal-icon">${icon("users", 22)}</div>
+          <p class="eyebrow">FIRST TIME HERE</p>
+          <h2 id="modal-title">Connect on your local network</h2>
+          <p class="modal-copy">C-LAN works only on a LAN. Check these once and discovery will be reliable.</p>
+          <div class="onboarding-list">
+            <div><strong>1. Same network</strong><span>Connect every device to the same Wi-Fi. Avoid guest networks, which often isolate clients.</span></div>
+            <div><strong>2. macOS</strong><span>Allow local network access in System Settings → Privacy &amp; Security → Local Network, and allow incoming connections in the firewall.</span></div>
+            <div><strong>3. Android</strong><span>Keep C-LAN in the foreground, disable battery optimization for it, and allow local-network access.</span></div>
+            <div><strong>4. Ports</strong><span>Allow UDP 45872 and TCP 45873 through any firewall on your devices.</span></div>
+          </div>
+          <div class="join-methods">
+            <button class="join-method-button" data-action="open-network">${icon("monitor", 19)}<span><strong>Check network status</strong><small>See live discovery information</small></span></button>
+          </div>
+          <button class="button button-primary button-wide" data-action="finish-onboarding">Got it</button>
         </section>
       </div>
     `;
@@ -1570,6 +1750,12 @@ appRoot.addEventListener("click", (event) => {
     appRoot.querySelector<HTMLInputElement>("#group-code")?.focus();
     return;
   }
+  if (action === "open-join-by-ip") {
+    modal = "join-by-ip";
+    render();
+    appRoot.querySelector<HTMLInputElement>("#join-ip-host")?.focus();
+    return;
+  }
   if (action === "open-connect-ip") {
     modal = "connect-ip";
     render();
@@ -1585,6 +1771,54 @@ appRoot.addEventListener("click", (event) => {
   if (action === "show-join-request-options") {
     modal = "select-join-group";
     render();
+    return;
+  }
+  if (action === "open-network") {
+    modal = "network";
+    render();
+    return;
+  }
+  if (action === "open-onboarding") {
+    modal = "onboarding";
+    render();
+    return;
+  }
+  if (action === "finish-onboarding") {
+    try {
+      localStorage.setItem("clan.onboarded.v1", "true");
+    } catch {
+      // Storage may be unavailable.
+    }
+    modal = null;
+    render();
+    return;
+  }
+  if (action === "cancel-transfer" && target.dataset.transferId) {
+    void invokeBackend<void>("cancel_transfer", { id: target.dataset.transferId })
+      .then(() => showToast("Transfer cancelled."))
+      .catch((error: unknown) => showToast(errorText(error)));
+    return;
+  }
+  if (action === "retry-transfer" && target.dataset.transferId) {
+    void invokeBackend<void>("retry_transfer", { fileId: target.dataset.transferId })
+      .then(() => showToast("Retrying transfer from where it stopped."))
+      .catch((error: unknown) => showToast(errorText(error)));
+    return;
+  }
+  if (action === "share-clipboard-open" && target.dataset.entryId) {
+    clipboardShareId = target.dataset.entryId;
+    modal = "share-clipboard";
+    render();
+    return;
+  }
+  if (action === "share-clipboard-send" && target.dataset.groupId && clipboardShareId) {
+    const entryId = clipboardShareId;
+    const groupId = target.dataset.groupId;
+    clipboardShareId = null;
+    modal = null;
+    void invokeBackend<void>("share_clipboard_entry", { entryId, groupId })
+      .then(() => showToast("Clipboard item sent to the group."))
+      .catch((error: unknown) => showToast(errorText(error)));
     return;
   }
   if (action === "scan-join-request" && target.dataset.groupId) {
@@ -1993,6 +2227,19 @@ appRoot.addEventListener("submit", async (event) => {
   if (!(form instanceof HTMLFormElement)) return;
   const data = new FormData(form);
 
+  if (form.id === "join-by-ip-form") {
+    const host = String(data.get("host") ?? "").trim();
+    const code = String(data.get("code") ?? "").trim();
+    if (!host || !code) return;
+    try {
+      await invokeBackend<string>("join_group_by_ip", { host, code });
+      modal = null;
+      showToast("Join request sent. Waiting for host approval.");
+    } catch (error) {
+      showToast(errorText(error));
+    }
+    return;
+  }
   if (form.id === "connect-ip-form") {
     const host = String(data.get("host") ?? "").trim();
     if (!host) return;
@@ -2130,6 +2377,11 @@ async function initialize(): Promise<void> {
       void refreshSnapshot().catch((error: unknown) => {
         console.error("Could not refresh C-LAN data.", error);
         showToast(errorText(error));
+      });
+    });
+    await listen("clan_transfer", () => {
+      void refreshSnapshot().catch((error: unknown) => {
+        console.error("Could not refresh transfer progress.", error);
       });
     });
     await listen<string>("clan_join_result", (event) => {

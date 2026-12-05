@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     thread,
@@ -32,6 +32,9 @@ const MAX_GROUP_TOMBSTONES: usize = 128;
 /// Keep beacons below the typical network MTU so `sendto` does not fail
 /// with EMSGSIZE. Tombstones are rotated across beacons when there are many.
 const MAX_BEACON_BYTES: usize = 1200;
+/// Prefix for an active LAN scan probe. Peers reply with a beacon addressed
+/// to the sender's discovery port, bypassing broadcast filtering.
+const SCAN_MAGIC: &[u8] = b"CLAN-SCAN-V1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +150,8 @@ pub struct NetworkDiagnostics {
     pub last_beacon_received: Option<u64>,
     pub last_error: Option<String>,
     pub error_count: u64,
+    pub last_scan_at: Option<u64>,
+    pub last_scan_targets: usize,
     pub peers: Vec<PeerDiagnostics>,
 }
 
@@ -403,6 +408,8 @@ struct NetworkState {
     last_beacon_received: Option<u64>,
     last_error: Option<String>,
     error_count: u64,
+    last_scan_at: Option<u64>,
+    last_scan_targets: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -618,6 +625,11 @@ impl LanService {
                 last_beacon_received: state.as_ref().and_then(|state| state.last_beacon_received),
                 last_error: state.as_ref().and_then(|state| state.last_error.clone()),
                 error_count: state.as_ref().map(|state| state.error_count).unwrap_or(0),
+                last_scan_at: state.as_ref().and_then(|state| state.last_scan_at),
+                last_scan_targets: state
+                    .as_ref()
+                    .map(|state| state.last_scan_targets)
+                    .unwrap_or(0),
                 peers: peer_diagnostics,
             }
         };
@@ -1610,7 +1622,12 @@ impl LanService {
 
             match socket.recv_from(&mut buffer) {
                 Ok((length, address)) => {
-                    if let Ok(beacon) = serde_json::from_slice::<Beacon>(&buffer[..length]) {
+                    let packet = &buffer[..length];
+                    if packet.starts_with(SCAN_MAGIC) {
+                        // A peer is actively scanning this subnet. Reply
+                        // directly to its discovery port with our beacon.
+                        self.send_beacon_to(&socket, SocketAddr::new(address.ip(), UDP_PORT));
+                    } else if let Ok(beacon) = serde_json::from_slice::<Beacon>(packet) {
                         self.receive_beacon(beacon, address);
                     }
                 }
@@ -1626,12 +1643,12 @@ impl LanService {
         }
     }
 
-    fn send_beacon(&self, socket: &UdpSocket) {
+    fn beacon_bytes(&self) -> Option<Vec<u8>> {
         let data = match self.lock_data() {
             Ok(data) => data.clone(),
             Err(error) => {
                 eprintln!("{error}");
-                return;
+                return None;
             }
         };
         let mut beacon = Beacon {
@@ -1691,14 +1708,22 @@ impl LanService {
                 }
                 Err(error) => {
                     eprintln!("C-LAN could not encode a discovery beacon: {error}");
-                    return;
+                    return None;
                 }
             }
         };
         if bytes.is_empty() {
-            return;
+            None
+        } else {
+            Some(bytes)
         }
-        match socket.send_to(&bytes, (Ipv4Addr::BROADCAST, UDP_PORT)) {
+    }
+
+    fn send_beacon_to(&self, socket: &UdpSocket, address: SocketAddr) {
+        let Some(bytes) = self.beacon_bytes() else {
+            return;
+        };
+        match socket.send_to(&bytes, address) {
             Ok(_) => {
                 if let Ok(mut state) = self.inner.network_state.lock() {
                     state.last_beacon_sent = Some(now_millis());
@@ -1706,7 +1731,7 @@ impl LanService {
                 }
             }
             Err(error) => {
-                let message = format!("C-LAN could not broadcast a beacon: {error}");
+                let message = format!("C-LAN could not send a discovery beacon: {error}");
                 eprintln!("{message}");
                 if let Ok(mut state) = self.inner.network_state.lock() {
                     state.last_error = Some(message);
@@ -1716,11 +1741,56 @@ impl LanService {
         }
     }
 
+    fn send_beacon(&self, socket: &UdpSocket) {
+        self.send_beacon_to(socket, SocketAddr::new(Ipv4Addr::BROADCAST.into(), UDP_PORT));
+    }
+
     fn broadcast_beacon(&self) {
         if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
             let _ = socket.set_broadcast(true);
             self.send_beacon(&socket);
         }
+    }
+
+    /// Actively probe every address on the local /24 subnet. Each C-LAN peer
+    /// replies with a beacon directly to this device's discovery port, so this
+    /// works even when broadcast packets are filtered by the OS or network.
+    pub fn scan_network(&self) -> Result<String, String> {
+        let local = local_ipv4().ok();
+        let device_id = self.lock_data()?.device_id.clone();
+        let mut probe = SCAN_MAGIC.to_vec();
+        probe.extend_from_slice(device_id.as_bytes());
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .map_err(|error| format!("Could not start a network scan: {error}"))?;
+        socket
+            .set_broadcast(true)
+            .map_err(|error| format!("Could not enable network scanning: {error}"))?;
+        let mut sent = 0usize;
+        let message = if let Some(local) = local {
+            let base = u32::from(local) & 0xffff_ff00;
+            for octet in 1u8..=254 {
+                let target = Ipv4Addr::from(base | u32::from(octet));
+                if target == local {
+                    continue;
+                }
+                if socket.send_to(&probe, (target, UDP_PORT)).is_ok() {
+                    sent += 1;
+                }
+            }
+            format!(
+                "Scanned {sent} addresses on {}/24. Nearby peers will appear shortly.",
+                Ipv4Addr::from(base)
+            )
+        } else {
+            "Could not detect the local subnet; scanned via broadcast instead.".to_string()
+        };
+        let _ = socket.send_to(&probe, (Ipv4Addr::BROADCAST, UDP_PORT));
+        if let Ok(mut state) = self.inner.network_state.lock() {
+            state.last_scan_at = Some(now_millis());
+            state.last_scan_targets = sent;
+        }
+        self.emit_update();
+        Ok(message)
     }
 
     fn receive_beacon(&self, mut beacon: Beacon, source: SocketAddr) {
@@ -2891,6 +2961,22 @@ fn decode_image_data_url(data_url: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(payload)
         .map_err(|_| "Invalid clipboard image.".to_string())
+}
+
+fn local_ipv4() -> Result<Ipv4Addr, String> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|error| format!("Could not detect the local network: {error}"))?;
+    socket
+        .connect("8.8.8.8:80")
+        .map_err(|error| format!("Could not detect the local network: {error}"))?;
+    match socket
+        .local_addr()
+        .map_err(|error| format!("Could not detect the local address: {error}"))?
+        .ip()
+    {
+        IpAddr::V4(address) => Ok(address),
+        IpAddr::V6(_) => Err("Only IPv4 local networks are supported.".into()),
+    }
 }
 
 fn now_millis() -> u64 {

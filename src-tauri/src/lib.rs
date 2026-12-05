@@ -94,6 +94,11 @@ fn connect_manual_peer(service: State<'_, LanService>, host: String) -> Result<S
 }
 
 #[tauri::command]
+fn scan_network(service: State<'_, LanService>) -> Result<String, String> {
+    service.scan_network()
+}
+
+#[tauri::command]
 fn cancel_transfer(service: State<'_, LanService>, id: String) -> Result<(), String> {
     service.cancel_transfer(id)
 }
@@ -217,6 +222,7 @@ pub fn run() {
             toggle_message_saved,
             delete_message,
             connect_manual_peer,
+            scan_network,
             cancel_transfer,
             retry_transfer,
             share_clipboard_entry,

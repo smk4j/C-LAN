@@ -79,6 +79,8 @@ type NetworkDiagnostics = {
   lastBeaconReceived: number | null;
   lastError: string | null;
   errorCount: number;
+  lastScanAt: number | null;
+  lastScanTargets: number;
   peers: PeerDiagnostics[];
 };
 
@@ -193,6 +195,8 @@ let state: AppState = {
     lastBeaconReceived: null,
     lastError: null,
     errorCount: 0,
+    lastScanAt: null,
+    lastScanTargets: 0,
     peers: [],
   },
   transfers: [],
@@ -812,6 +816,31 @@ function joinRequests(): string {
   `;
 }
 
+function mobileNav(): string {
+  return `
+    <nav class="mobile-nav" aria-label="Mobile navigation">
+      <div class="mobile-room-strip">
+        ${
+          state.rooms.length
+            ? state.rooms
+                .map(
+                  (room) => `<button class="mobile-room-chip ${state.activeRoomId === room.id ? "is-active" : ""}" data-action="open-room" data-room-id="${escapeHtml(room.id)}">${escapeHtml(room.name)}</button>`,
+                )
+                .join("")
+            : `<button class="mobile-room-chip is-active" data-action="open-home">My messages</button>`
+        }
+      </div>
+      <div class="mobile-nav-actions">
+        <button class="mobile-nav-button ${state.activeRoomId === null && personalView === "messages" ? "is-active" : ""}" data-action="open-home" aria-label="My messages">${icon("home")}<span>Home</span></button>
+        <button class="mobile-nav-button ${state.activeRoomId === null && personalView === "clipboard" ? "is-active" : ""}" data-action="open-my-clipboard" aria-label="My clipboard">${icon("clipboard")}<span>Clipboard</span></button>
+        <button class="mobile-nav-button" data-action="scan-network" aria-label="Scan nearby network">${icon("scan")}<span>Scan</span></button>
+        <button class="mobile-nav-button" data-action="join" aria-label="Join a group">${icon("users")}<span>Join</span></button>
+        <button class="mobile-nav-button" data-action="open-network" aria-label="Network diagnostics">${icon("monitor")}<span>Network</span></button>
+      </div>
+    </nav>
+  `;
+}
+
 function searchButton(groupId?: string): string {
   if (groupId) {
     return `<button class="icon-button search-button" data-action="open-group-search" data-group-id="${escapeHtml(groupId)}" aria-label="Search messages and files in this group" title="Search this group">${icon("search", 17)}</button>`;
@@ -877,6 +906,7 @@ function homeContent(): string {
             <div class="welcome-actions">
               <button class="button button-primary" data-action="create">${icon("plus", 17)} Create a group</button>
               <button class="button button-secondary" data-action="join">${icon("users", 17)} Join a group</button>
+              <button class="button button-secondary" data-action="scan-network">${icon("scan", 17)} Scan network</button>
             </div>
           </div>
         </section>
@@ -1462,6 +1492,10 @@ function dialog(): string {
             <div><strong>${d.errorCount}</strong><span>Network errors</span></div>
             <div><strong>${d.peers.length}</strong><span>Discovered peers</span></div>
           </div>
+          <p class="modal-copy">${d.lastScanAt ? `Last active scan: ${ago(d.lastScanAt)} · ${d.lastScanTargets} addresses probed · ${d.peers.length} device(s) found.` : "No active scan yet. An active scan probes every address on your local network and works even when broadcast discovery is blocked."}</p>
+          <div class="join-methods">
+            <button class="join-method-button" data-action="scan-network">${icon("scan", 19)}<span><strong>Scan nearby network</strong><small>Force a full local-network scan now</small></span></button>
+          </div>
           ${d.lastError ? `<p class="diagnostic-error">${escapeHtml(d.lastError)}</p>` : ""}
           ${
             d.peers.length
@@ -1600,6 +1634,7 @@ function render(): void {
     <div class="app-shell ${sidebarCollapsed ? "is-sidebar-collapsed" : ""}">
       ${sidebar()}
       ${room ? groupContent(room) : personalView === "clipboard" ? clipboardContent() : personalView === "saved" ? savedContent() : homeContent()}
+      ${mobileNav()}
       ${dialog()}
       ${toastMessage ? `<div class="toast" role="status">${escapeHtml(toastMessage)}</div>` : ""}
     </div>
@@ -1771,6 +1806,15 @@ appRoot.addEventListener("click", (event) => {
   if (action === "show-join-request-options") {
     modal = "select-join-group";
     render();
+    return;
+  }
+  if (action === "scan-network") {
+    void invokeBackend<string>("scan_network")
+      .then(async (result) => {
+        await refreshSnapshot();
+        showToast(result);
+      })
+      .catch((error: unknown) => showToast(errorText(error)));
     return;
   }
   if (action === "open-network") {

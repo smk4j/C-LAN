@@ -260,7 +260,27 @@ let clipboardShareId: string | null = null;
 let clipboardQuery = "";
 const olderMessagesLoadedExhausted = new Set<string>();
 
+let lastSnapshotSignature = "";
+let snapshotRefreshTimer = 0;
+
+function snapshotSignature(snapshot: Snapshot): string {
+  try {
+    return JSON.stringify(snapshot);
+  } catch {
+    // If serialization fails, fall through and always process the snapshot.
+    return "";
+  }
+}
+
 function applySnapshot(snapshot: Snapshot): void {
+  // Skip redundant re-renders when the backend reports an unchanged snapshot.
+  // Beacon refreshes and sync callbacks can fire repeatedly with identical data;
+  // re-rendering the whole app each time wastes JS heap and triggers GC churn.
+  const signature = snapshotSignature(snapshot);
+  if (signature !== "" && signature === lastSnapshotSignature) {
+    return;
+  }
+  lastSnapshotSignature = signature;
   state.profile = snapshot.profile;
   state.rooms = snapshot.groups;
   state.messages = snapshot.messages;
@@ -368,6 +388,14 @@ async function loadVisibleClipboardImages(): Promise<void> {
       console.error("Could not load clipboard image.", error);
     }
   }));
+  // Drop cached image data URLs that fell outside the visible window so the
+  // in-memory cache cannot grow without bound between sessions of scrolling.
+  const visibleIds = new Set(visible.map((entry) => entry.id));
+  for (const cachedId of Array.from(clipboardImageCache.keys())) {
+    const entry = clipboardEntries.find((item) => item.id === cachedId);
+    if (!entry || entry.pinned || visibleIds.has(cachedId)) continue;
+    clipboardImageCache.delete(cachedId);
+  }
   render();
 }
 
@@ -1613,6 +1641,37 @@ function dialog(): string {
   `;
 }
 
+const renderedRegions = new Map<string, string>();
+
+function renderRegion(key: string, parent: HTMLElement, selector: string, html: string): void {
+  if (renderedRegions.get(key) === html) return;
+  renderedRegions.set(key, html);
+  const existing = parent.querySelector<HTMLElement>(selector);
+  if (!html) {
+    existing?.remove();
+    if (existing) renderedRegions.delete(key);
+    return;
+  }
+  if (!existing) {
+    parent.insertAdjacentHTML("beforeend", html);
+    return;
+  }
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const node = template.content.firstElementChild;
+  if (node) parent.replaceChild(node, existing);
+}
+
+function ensureAppShell(): HTMLElement {
+  let shell = appRoot.querySelector<HTMLElement>(".app-shell");
+  if (!shell) {
+    shell = document.createElement("div");
+    shell.className = "app-shell";
+    appRoot.appendChild(shell);
+  }
+  return shell;
+}
+
 function render(): void {
   const previousGroupScroll = appRoot.querySelector<HTMLElement>(".group-scroll");
   const previousRoomId = previousGroupScroll?.dataset.roomId;
@@ -1649,20 +1708,28 @@ function render(): void {
   }
 
   if (!state.profile) {
+    renderedRegions.clear();
     appRoot.innerHTML = `${setupView()}${toastMessage ? `<div class="toast" role="status">${escapeHtml(toastMessage)}</div>` : ""}`;
     return;
   }
 
   const room = state.rooms.find((item) => item.id === state.activeRoomId);
-  appRoot.innerHTML = `
-    <div class="app-shell ${sidebarCollapsed ? "is-sidebar-collapsed" : ""}">
-      ${sidebar()}
-      ${room ? groupContent(room) : personalView === "clipboard" ? clipboardContent() : personalView === "saved" ? savedContent() : homeContent()}
-      ${mobileNav()}
-      ${dialog()}
-      ${toastMessage ? `<div class="toast" role="status">${escapeHtml(toastMessage)}</div>` : ""}
-    </div>
-  `;
+  const contentHtml = room ? groupContent(room) : personalView === "clipboard" ? clipboardContent() : personalView === "saved" ? savedContent() : homeContent();
+
+  // Region-based rendering: only touch the DOM regions whose markup changed.
+  const shell = ensureAppShell();
+  const shellClassName = `app-shell ${sidebarCollapsed ? "is-sidebar-collapsed" : ""}`;
+  if (shell.className !== shellClassName) {
+    shell.className = shellClassName;
+  }
+
+  renderRegion("sidebar", shell, "aside.sidebar", sidebar());
+  renderRegion("content", shell, "section.content-panel", contentHtml);
+  renderRegion("mobile-nav", shell, "nav.mobile-nav", mobileNav());
+
+  renderRegion(`dialog:${modal ?? "none"}`, shell, ".modal-backdrop", dialog());
+
+  renderRegion(`toast:${toastMessage ? "visible" : "hidden"}`, shell, ".toast", toastMessage ? `<div class="toast" role="status">${escapeHtml(toastMessage)}</div>` : "");
 
   if (focusId && focusValue !== null) {
     const restored = document.getElementById(focusId);
@@ -2465,15 +2532,22 @@ appRoot.addEventListener("keydown", (event) => {
 async function initialize(): Promise<void> {
   try {
     await listen("clan_updated", () => {
-      void refreshSnapshot().catch((error: unknown) => {
-        console.error("Could not refresh C-LAN data.", error);
-        showToast(errorText(error));
-      });
+      // Coalesce bursts of backend events into a single refresh.
+      window.clearTimeout(snapshotRefreshTimer);
+      snapshotRefreshTimer = window.setTimeout(() => {
+        void refreshSnapshot().catch((error: unknown) => {
+          console.error("Could not refresh C-LAN data.", error);
+          showToast(errorText(error));
+        });
+      }, 120);
     });
     await listen("clan_transfer", () => {
-      void refreshSnapshot().catch((error: unknown) => {
-        console.error("Could not refresh transfer progress.", error);
-      });
+      window.clearTimeout(snapshotRefreshTimer);
+      snapshotRefreshTimer = window.setTimeout(() => {
+        void refreshSnapshot().catch((error: unknown) => {
+          console.error("Could not refresh transfer progress.", error);
+        });
+      }, 120);
     });
     await listen<string>("clan_join_result", (event) => {
       showToast(event.payload);
